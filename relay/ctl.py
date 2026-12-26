@@ -1,9 +1,71 @@
-"""Operator commands: stop | start | status | chats | check-update | update"""
+"""Operator commands: stop | start | status | check-config [path] | ready |
+chats [device_id] | check-update | update"""
 import os
+import sqlite3
 import sys
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
+from . import config
 from .gowa import Gowa
+
+
+def check_config(path):
+    """Offline: reads the file and environment only. Prints no identifiers."""
+    try:
+        cfg = config.load(path)
+        for name in ("GOWA_PASSWORD", "WEBHOOK_SECRET"):
+            config.secret(name)
+    except (OSError, ValueError, TypeError) as exc:
+        detail = exc.strerror if isinstance(exc, OSError) else str(exc)
+        sys.exit(f"config INVALID: {detail}")
+    print(f"config OK: pairs={len(cfg.pairs)} accounts={len(cfg.accounts)} "
+          f"rate_mode={cfg.rate_limit_mode} per_minute={cfg.max_per_minute} "
+          + (f"account_per_minute={cfg.account_max_per_minute} "
+             if cfg.rate_limit_mode == "per_minute" else f"per_hour={cfg.max_per_hour} ") +
+          f"dry_run={cfg.dry_run} media={cfg.forward_media} "
+          f"reactions={cfg.forward_reactions} mark_read={cfg.mark_read_on_reply}")
+    if cfg.forward_reactions:
+        print("reactions also need WEBHOOK_EVENTS=message,message.reaction for gowa")
+
+
+def _database(data_dir):
+    return sqlite3.connect(f"{(data_dir / 'state.db').resolve().as_uri()}?mode=ro", uri=True)
+
+
+def ready(data_dir, url="http://127.0.0.1:8080/ready"):
+    """The relay answers locally and its state database passes a quick check."""
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(url, timeout=3) as res:
+            ok = res.status == 200
+        db = _database(data_dir)
+        try:
+            ok = ok and db.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+        finally:
+            db.close()
+    except (OSError, sqlite3.Error):
+        ok = False
+    return ok
+
+
+def problems(data_dir):
+    """Counts of sends that need a human look. They are never replayed."""
+    totals = {"uncertain": 0, "failed": 0}
+    try:
+        db = _database(data_dir)
+        try:
+            for table in ("v2_seen", "v2_reaction"):
+                for status, count in db.execute(
+                        f"SELECT status, COUNT(*) FROM {table} GROUP BY status"):
+                    if status in totals:
+                        totals[status] += count
+        finally:
+            db.close()
+    except sqlite3.Error:
+        return None
+    return totals
 
 
 def main():
@@ -13,12 +75,21 @@ def main():
         stop_file.touch(mode=0o600)
     elif command == "start":
         stop_file.unlink(missing_ok=True)
+    elif command == "check-config":
+        check_config(sys.argv[2] if len(sys.argv) > 2
+                     else os.environ.get("RELAY_CONFIG", "/config/config.json"))
+        return
+    elif command == "ready":
+        ok = ready(stop_file.parent)
+        print("ready" if ok else "NOT ready")
+        sys.exit(0 if ok else 1)
     elif command == "chats":
         # Prints identifiers to your terminal only, for filling in config.json.
         gowa = Gowa(os.environ.get("GOWA_URL", "http://gowa:3000"), "relay",
-                    os.environ["GOWA_PASSWORD"])
-        device = gowa.request("GET", "/devices/relay")["results"]
-        print("spare account:", device.get("jid"))
+                    os.environ["GOWA_PASSWORD"],
+                    sys.argv[2] if len(sys.argv) > 2 else "relay")
+        device = gowa.request("GET", "/devices/" + urllib.parse.quote(gowa.device_id, safe=""))["results"]
+        print("linked account:", device.get("jid"))
         for chat in gowa.request("GET", "/chats?limit=50")["results"]["data"]:
             print(f'{chat["jid"]!s:40} {chat["name"]!r}')
         return
@@ -56,6 +127,10 @@ def main():
     elif command != "status":
         sys.exit(__doc__)
     print("STOPPED" if stop_file.exists() else "running")
+    if command == "status":
+        totals = problems(stop_file.parent)
+        if totals is not None:
+            print(f"uncertain={totals['uncertain']} failed={totals['failed']} (not replayed)")
 
 
 if __name__ == "__main__":

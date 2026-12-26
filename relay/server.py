@@ -31,6 +31,12 @@ def make_server(address, relay, secret):
     class Handler(BaseHTTPRequestHandler):
         timeout = 10
 
+        def do_GET(self):
+            # Readiness is answered to loopback only; it says nothing about WhatsApp.
+            if self.path != "/ready" or self.client_address[0] != "127.0.0.1":
+                return self.reply(404)
+            self.reply(200 if relay.ready() else 503)
+
         def do_POST(self):
             try:
                 length = int(self.headers.get("Content-Length", ""))
@@ -75,14 +81,11 @@ def main():
     cfg = config.load(os.environ.get("RELAY_CONFIG", "/config/config.json"))
     secret = config.secret("WEBHOOK_SECRET")
     gowa = Gowa(os.environ.get("GOWA_URL", "http://gowa:3000"), "relay",
-                config.secret("GOWA_PASSWORD"), cfg.device_id)
-    # send_text wrapper preserves the old callable signature for tests and dry paths.
-    def send_text(jid, text, key):
-        return gowa.send_text(jid, text, key)
-
-    relay = Relay(cfg, os.environ.get("RELAY_DATA", "/data"), secret, send_text, gowa=gowa)
-    log.info("starting dry_run=%s stopped=%s media=%s reactions=%s mark_read=%s",
-             cfg.dry_run, relay.stop_file.exists(), cfg.forward_media,
+                config.secret("GOWA_PASSWORD"))
+    relay = Relay(cfg, os.environ.get("RELAY_DATA", "/data"), secret, gowa.send_text,
+                  gowa=gowa)
+    log.info("starting pairs=%d dry_run=%s stopped=%s media=%s reactions=%s mark_read=%s",
+             len(cfg.pairs), cfg.dry_run, relay.stop_file.exists(), cfg.forward_media,
              cfg.forward_reactions, cfg.mark_read_on_reply)
     make_server(("0.0.0.0", 8080), relay, secret).serve_forever()
 
