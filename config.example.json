@@ -5,5 +5,11 @@
   "dry_run": true,
   "max_per_minute": 5,
   "max_per_hour": 40,
-  "max_message_age_seconds": 120
+  "max_message_age_seconds": 120,
+  "forward_media": false,
+  "forward_reactions": false,
+  "mark_read_on_reply": false,
+  "max_media_bytes": 15000000,
+  "media_download_timeout_seconds": 30,
+  "id_map_ttl_seconds": 86400
 }

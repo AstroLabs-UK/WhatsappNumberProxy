@@ -76,8 +76,14 @@ def main():
     secret = config.secret("WEBHOOK_SECRET")
     gowa = Gowa(os.environ.get("GOWA_URL", "http://gowa:3000"), "relay",
                 config.secret("GOWA_PASSWORD"), cfg.device_id)
-    relay = Relay(cfg, os.environ.get("RELAY_DATA", "/data"), secret, gowa.send_text)
-    log.info("starting dry_run=%s stopped=%s", cfg.dry_run, relay.stop_file.exists())
+    # send_text wrapper preserves the old callable signature for tests and dry paths.
+    def send_text(jid, text, key):
+        return gowa.send_text(jid, text, key)
+
+    relay = Relay(cfg, os.environ.get("RELAY_DATA", "/data"), secret, send_text, gowa=gowa)
+    log.info("starting dry_run=%s stopped=%s media=%s reactions=%s mark_read=%s",
+             cfg.dry_run, relay.stop_file.exists(), cfg.forward_media,
+             cfg.forward_reactions, cfg.mark_read_on_reply)
     make_server(("0.0.0.0", 8080), relay, secret).serve_forever()
 
 
