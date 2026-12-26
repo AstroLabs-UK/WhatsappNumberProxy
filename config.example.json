@@ -1,0 +1,9 @@
+{
+  "spare_jid": "<SPARE_NUMBER_DIGITS>@s.whatsapp.net",
+  "personal_chat_id": "<PERSONAL_NUMBER_DIGITS>@s.whatsapp.net",
+  "instinct_chat_id": "<INSTINCT_OR_TEST_CHAT_ID>",
+  "dry_run": true,
+  "max_per_minute": 5,
+  "max_per_hour": 40,
+  "max_message_age_seconds": 120
+}

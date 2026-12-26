@@ -1,0 +1,4 @@
+# Add only while pairing. Publishes GOWA to this machine's loopback, nowhere else.
+services:
+  gowa:
+    ports: ["127.0.0.1:3000:3000"]
