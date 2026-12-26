@@ -22,6 +22,7 @@ services:
       WHATSAPP_WEBHOOK: "http://relay:8080/webhook"
       WHATSAPP_WEBHOOK_SECRET: "${WEBHOOK_SECRET:?set WEBHOOK_SECRET in .env}"
       WHATSAPP_WEBHOOK_EVENTS: "message"
+      # To forward reactions, set to "message,message.reaction" and enable forward_reactions in config.json
       WHATSAPP_WEBHOOK_IGNORE_JIDS: "@g.us"
       WHATSAPP_WEBHOOK_INCLUDE_OUTGOING: "false"
       WHATSAPP_WEBHOOK_INCLUDE_RAW: "false"
