@@ -2,64 +2,175 @@
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 JID = re.compile(r"[0-9]{6,20}@(s\.whatsapp\.net|lid)")
-ID_KEYS = ("spare_jid", "personal_chat_id", "instinct_chat_id")
+NAME = re.compile(r"[A-Za-z0-9_-]{1,32}")
+LEGACY_KEYS = ("spare_jid", "personal_chat_id", "instinct_chat_id", "device_id")
+BOOLS = ("dry_run", "forward_media", "forward_reactions", "mark_read_on_reply")
+INTS = ("max_per_minute", "max_per_hour", "max_message_age_seconds",
+        "max_media_bytes", "media_download_timeout_seconds", "id_map_ttl_seconds",
+        "account_max_per_minute")
+RATE_MODES = ("hourly", "per_minute")
+# Guardrails for per_minute mode only, which has no hourly ceiling.
+PAIR_MINUTE_CEILING = 20
+ACCOUNT_MINUTE_CEILING = 30
 
-OPTIONAL_BOOLS = (
-    "forward_media",
-    "forward_reactions",
-    "mark_read_on_reply",
-)
-OPTIONAL_INTS = (
-    "max_media_bytes",
-    "media_download_timeout_seconds",
-    "id_map_ttl_seconds",
-)
+
+@dataclass(frozen=True)
+class Endpoint:
+    device_id: str
+    account_jid: str
+    chat: str
+
+
+@dataclass(frozen=True)
+class Pair:
+    id: str
+    a: Endpoint
+    b: Endpoint
+    mark_read: bool = True      # per-pair opt-out; the global switch must be on too
 
 
 @dataclass(frozen=True)
 class Config:
-    spare_jid: str
-    personal_chat_id: str
-    instinct_chat_id: str
-    device_id: str = "relay"
+    pairs: tuple
+    legacy: bool = False
     dry_run: bool = True
+    rate_limit_mode: str = "hourly"
+    account_max_per_minute: int = 10     # per_minute mode only
     max_per_minute: int = 5
     max_per_hour: int = 40
     max_message_age_seconds: int = 120
-    # New features: all off by default so existing configs keep working.
     forward_media: bool = False
     forward_reactions: bool = False
     mark_read_on_reply: bool = False
     max_media_bytes: int = 15_000_000
     media_download_timeout_seconds: int = 30
     id_map_ttl_seconds: int = 86_400
+    routes: dict = field(default_factory=dict)      # (device_id, chat) -> (pair, src, dst)
+    accounts: dict = field(default_factory=dict)    # device_id -> account JID
+
+
+def _keys(value, required, optional, where):
+    if not isinstance(value, dict):
+        raise ValueError(f"{where} must be an object")
+    if set(value) - required - optional or required - set(value):
+        raise ValueError(f"{where} needs {sorted(required)} and allows {sorted(optional)}")
+
+
+def _jid(value, where, phone_only=False):
+    if (not isinstance(value, str) or not JID.fullmatch(value)
+            or (phone_only and not value.endswith("@s.whatsapp.net"))):
+        kind = "phone JID" if phone_only else "one-to-one JID"
+        raise ValueError(f"{where} is missing, a placeholder, or not a {kind}")
+    return value
+
+
+def _name(value, where):
+    if not isinstance(value, str) or not NAME.fullmatch(value):
+        raise ValueError(f"{where} must be 1-32 letters, digits, '-' or '_'")
+    return value
+
+
+def _legacy_pair(data):
+    spare = _jid(data.get("spare_jid"), "spare_jid", True)
+    device = data.get("device_id", "relay")
+    if not isinstance(device, str) or not device:
+        raise ValueError("device_id must be a non-empty string")
+    personal = _jid(data.get("personal_chat_id"), "personal_chat_id")
+    target = _jid(data.get("instinct_chat_id"), "instinct_chat_id")
+    if len({spare, personal, target}) != 3:
+        raise ValueError("the three identifiers must be different")
+    return (Pair("default", Endpoint(device, spare, personal),
+                 Endpoint(device, spare, target)),), {device: spare}
+
+
+def _multi_pairs(data):
+    raw_accounts, raw_pairs = data.get("accounts"), data.get("pairs")
+    if not isinstance(raw_accounts, dict) or not raw_accounts:
+        raise ValueError("accounts must be a non-empty object")
+    if not isinstance(raw_pairs, list) or not raw_pairs:
+        raise ValueError("pairs must be a non-empty list")
+    names, devices = {}, {}
+    for name, account in raw_accounts.items():
+        _name(name, "account name")
+        _keys(account, {"device_id", "jid"}, set(), "account")
+        device = _name(account["device_id"], "device_id")
+        jid = _jid(account["jid"], "account jid", True)
+        if device in devices or jid in devices.values():
+            raise ValueError("accounts must have distinct device_id and jid")
+        devices[device] = jid
+        names[name] = (device, jid)
+    pairs, ids, used, chats_used = [], set(), set(), set()
+    for raw in raw_pairs:
+        _keys(raw, {"id", "a", "b"}, {"mark_read"}, "pair")
+        pair_id = _name(raw["id"], "pair id")
+        if pair_id in ids:
+            raise ValueError("duplicate pair id")
+        ids.add(pair_id)
+        ends = []
+        for side in ("a", "b"):
+            _keys(raw[side], {"account", "chat"}, set(), "endpoint")
+            if raw[side]["account"] not in names:
+                raise ValueError("endpoint names an unknown account")
+            device, jid = names[raw[side]["account"]]
+            chat = _jid(raw[side]["chat"], "endpoint chat")
+            # A linked account as a chat would allow self-pairs and multi-hop routes.
+            if chat in devices.values():
+                raise ValueError("an endpoint chat cannot be one of the linked accounts")
+            ends.append(Endpoint(device, jid, chat))
+        if ends[0].chat == ends[1].chat:
+            raise ValueError("self-pair: both endpoints are the same chat")
+        for end in ends:
+            if (end.device_id, end.chat) in used:
+                raise ValueError("an account/chat endpoint may belong to only one pair")
+            used.add((end.device_id, end.chat))
+            chats_used.add(end.chat)
+        mark = raw.get("mark_read", True)
+        if type(mark) is not bool:
+            raise ValueError("pair mark_read must be true or false")
+        pairs.append(Pair(pair_id, ends[0], ends[1], mark))
+    return tuple(pairs), devices
 
 
 def parse(data):
-    unknown = set(data) - set(Config.__dataclass_fields__)
+    if not isinstance(data, dict):
+        raise ValueError("config must be a JSON object")
+    options = set(BOOLS) | set(INTS) | {"rate_limit_mode"}
+    unknown = set(data) - options - set(LEGACY_KEYS) - {"accounts", "pairs"}
     if unknown:
         raise ValueError(f"unknown config keys: {sorted(unknown)}")
-    cfg = Config(**data)
-    for key in ID_KEYS:
-        value = getattr(cfg, key)
-        if not isinstance(value, str) or not JID.fullmatch(value):
-            raise ValueError(f"{key} is missing, a placeholder, or not a one-to-one JID")
-    if not cfg.spare_jid.endswith("@s.whatsapp.net"):
-        raise ValueError("spare_jid must be a phone JID (@s.whatsapp.net)")
-    if len({getattr(cfg, k) for k in ID_KEYS}) != 3:
-        raise ValueError("the three identifiers must be different")
-    if type(cfg.dry_run) is not bool:
-        raise ValueError("dry_run must be true or false")
-    for key in OPTIONAL_BOOLS:
+    multi = "pairs" in data or "accounts" in data
+    if multi and set(data) & set(LEGACY_KEYS):
+        raise ValueError("use either the legacy one-pair keys or accounts/pairs, not both")
+    pairs, accounts = _multi_pairs(data) if multi else _legacy_pair(data)
+    routes = {}
+    for pair in pairs:
+        routes[(pair.a.device_id, pair.a.chat)] = (pair, pair.a, pair.b)
+        routes[(pair.b.device_id, pair.b.chat)] = (pair, pair.b, pair.a)
+    cfg = Config(pairs=pairs, legacy=not multi, routes=routes, accounts=accounts,
+                 **{k: v for k, v in data.items() if k in options})
+    for key in BOOLS:
         if type(getattr(cfg, key)) is not bool:
             raise ValueError(f"{key} must be true or false")
-    for key in ("max_per_minute", "max_per_hour", "max_message_age_seconds") + OPTIONAL_INTS:
+    for key in INTS:
         value = getattr(cfg, key)
         if type(value) is not int or value < 1:
             raise ValueError(f"{key} must be a positive whole number")
+    if cfg.rate_limit_mode not in RATE_MODES:
+        raise ValueError("rate_limit_mode must be 'hourly' or 'per_minute'")
+    if cfg.rate_limit_mode == "hourly":
+        if "account_max_per_minute" in data:
+            raise ValueError("account_max_per_minute needs rate_limit_mode 'per_minute'")
+    else:
+        if "max_per_hour" in data:
+            raise ValueError("remove max_per_hour: per_minute mode has no hourly cap")
+        if cfg.max_per_minute > PAIR_MINUTE_CEILING:
+            raise ValueError(f"max_per_minute must be <= {PAIR_MINUTE_CEILING} per pair")
+        if not cfg.max_per_minute <= cfg.account_max_per_minute <= ACCOUNT_MINUTE_CEILING:
+            raise ValueError("account_max_per_minute must be from max_per_minute to "
+                             f"{ACCOUNT_MINUTE_CEILING}")
     if cfg.max_media_bytes > 50_000_000:
         raise ValueError("max_media_bytes must be <= 50000000")
     return cfg

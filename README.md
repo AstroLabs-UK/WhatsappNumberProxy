@@ -11,120 +11,116 @@ The spare account is the middleman. GOWA pairs with it as a linked device and pa
 
 The recipient sees the spare number as the sender. The relay uses ordinary WhatsApp messages and does not merge chat histories.
 
-## Features
+## Features (all new ones are off by default)
 
-| Feature | Default | Notes |
-|--------|---------|--------|
-| Two-way plain text | on | Existing behaviour |
-| Caption photos | off (`forward_media`) | Via `POST /send/image` after documented download |
-| Native voice notes (PTT) | off (`forward_media`) | Via `POST /send/audio` with `ptt=true`; confirm playback on a phone |
-| Videos | off (`forward_media`) | Via `POST /send/video` |
-| Documents / stickers / non-PTT audio | off (`forward_media`) | Supported by pinned GOWA; same download path |
-| Quoted replies | when ID map exists | Expiring original↔forwarded ID map; unmatched quotes send unquoted |
-| Emoji reactions (add/change/remove) | off (`forward_reactions`) | Requires `message.reaction` in GOWA webhook events and a verified ID map |
-| Mark original message read after successful forward | off (`mark_read_on_reply`) | Opt-in; uses linked account only |
+| Feature | Switch | Notes |
+|---|---|---|
+| Two-way text and quoted replies | on | A quote with no known mapping is sent unquoted |
+| Several isolated pairs | `accounts` + `pairs` | See `config.pairs.example.json`. Legacy one-pair config needs no edits |
+| Photo, video, voice note, audio, document, sticker | `forward_media` | See accepted formats below |
+| Reactions: add, change, remove | `forward_reactions` + `WEBHOOK_EVENTS` | Only for messages the relay forwarded or received and mapped |
+| Read receipt on the source message | `mark_read_on_reply` | After any successful forward, quoted or not (the key name is historical) |
 
-**Not supported (skipped, never converted to text):** groups, history sync, view-once, disappearing messages, calls, presence, exposed ports.
+**Never forwarded:** groups, broadcasts, calls, presence, history, view-once, disappearing media, video notes, locations, contacts, polls, edits and deletions. Plain text in a disappearing chat is still forwarded, as before.
 
-### Read receipts (important)
+### Pairs
 
-GOWA exposes `POST /message/{message_id}/read`. When `mark_read_on_reply` is true and a forward succeeds, the relay marks **only** the inbound message ID it just processed in an approved chat (verified ID, not timing). 
+Each endpoint is a linked account plus a one-to-one chat and belongs to one pair only. Self-pairs, overlaps and using a linked account as a chat are rejected. There is no fan-out or multi-hop routing. A pair may span two linked accounts. Pair each extra account with `python3 pair.py <device_id>` (with `compose.pair.yaml` active) and list chats with `python -m relay.ctl chats <device_id>`. Use the same ID form (phone or `@lid`) that the webhook reports; the relay cannot tell offline that two forms are the same person. Renaming a pair ID resets its mappings and dedupe: STOP and wait two minutes first.
 
-GOWA’s docs state that this API marks that message **and earlier messages in the same chat** as read. Any receipt is from the **linked (spare) account**, not proof that a human or assistant read the message. Respect WhatsApp’s read-receipt privacy settings. If the setting is off, the ID cannot be verified, or the call fails, the message is left unread.
+Echo and repeat protection are per pair. How sending limits apply depends on the mode below.
 
-### Media safety
+### Rate limits
 
-- Media is fetched only through GOWA’s documented `GET /message/{id}/download` (plus authenticated statics under the GOWA base URL). URLs inside message payloads are never used.
-- Size and download time are bounded (`max_media_bytes`, `media_download_timeout_seconds`).
-- Temporary files are removed on success or failure.
-- Dry run does not download, send, or mark anything read.
-- Content, identifiers and secrets stay out of logs.
+**`"rate_limit_mode": "hourly"` (default, and every existing config).** `max_per_minute` (5) and `max_per_hour` (40) are shared by all pairs. Reaching either latches the global STOP until you run `ctl start`. Reactions have their own count and are dropped without latching STOP.
 
-## Intended setup
+**`"rate_limit_mode": "per_minute"` (opt-in).** Rolling 60-second windows, no hourly cap and no latch:
 
-1. Run the relay and the pinned GOWA release with Docker Compose. Keep the API and webhook on a private network and the pairing UI on localhost.
-2. Pair a spare WhatsApp account you control by scanning GOWA’s QR code. Configure the linked device and the two approved one-to-one chats locally.
-3. Start in dry-run mode. Test both directions with accounts you control, and check that unapproved chats and duplicate events do not trigger a send. Enable live forwarding only after those checks pass.
-4. To stop forwarding, use the kill switch (`python -m relay.ctl stop`) or stop the relay service. If you are retiring the setup, remove GOWA from the spare account’s Linked Devices in WhatsApp.
+| Key | Meaning | Default | Allowed |
+|---|---|---|---|
+| `max_per_minute` | each pair, both directions | 5 | 1–20 |
+| `account_max_per_minute` | each sending linked account, across its pairs | 10 | `max_per_minute` to 30 |
 
-### Enabling media or reactions
+Messages and reactions share these budgets. Remove `max_per_hour` when selecting this mode:
 
-In `config.json` (existing keys remain valid; new keys default to false if omitted):
+    "rate_limit_mode": "per_minute",
+    "max_per_minute": 10,
+    "account_max_per_minute": 20
 
-```json
-{
-  "forward_media": true,
-  "forward_reactions": true,
-  "mark_read_on_reply": false,
-  "max_media_bytes": 15000000,
-  "media_download_timeout_seconds": 30,
-  "id_map_ttl_seconds": 86400
-}
-```
+A pair at its cap pauses while other pairs carry on, as far as the account budget allows. **Over-limit messages are dropped, not queued or replayed.** The ceilings are this relay's guardrails, not a WhatsApp allowance: 30 a minute sustained is 1,800 an hour, and a loop whose text keeps changing continues at the cap until you STOP it. Raise limits gradually.
 
-For reactions, also set GOWA’s webhook events to include reactions, e.g. in `compose.yaml`:
+Dry runs are counted only against other dry runs, in both modes, and never latch STOP. A STOP latched by an earlier version stays until `ctl start`. Switching back to `hourly` counts the last hour's sends, so wait an hour first or it may latch at once.
 
-```yaml
-WHATSAPP_WEBHOOK_EVENTS: "message,message.reaction"
-```
+**Provider throttles** apply in both modes. A 429 from GOWA (send pacing or WhatsApp's reach-out restriction), or a recognised WhatsApp rate-limit error, pauses that linked account for `Retry-After` (at most 24 hours), or else 60 seconds doubling to 15 minutes. The pause survives restarts. Messages arriving during it are dropped. The throttled request is not retried.
 
-Then recreate the GOWA container so the env change applies.
+**Logs** use numbers in config order, never identifiers. Times are UTC.
 
-## Capability matrix (pinned GOWA v10.9.0)
+| Log starts with | Meaning |
+|---|---|
+| `local limit: scope=pair` or `scope=account` | Your per-minute cap; `pause_ends` is the earliest time a slot frees |
+| `local limit reached (...)` | Hourly mode; STOP is latched |
+| `provider throttle:` / `provider pause:` | GOWA or WhatsApp; `pause_ends` shown |
+| `STOP active` | Emergency stop; only `ctl start` ends it |
 
-| Direction / type | Works in unit tests | Needs receiving-phone test | Unsupported |
-|------------------|---------------------|----------------------------|-------------|
-| Text both ways | yes | optional regression | — |
-| Image + caption | download/send mocked | visual quality, caption | — |
-| Voice note (PTT) | mocked send with ptt | native bubble / autoplay | — |
-| Video | mocked | playback, size limits | — |
-| Document / sticker / audio file | mocked | client rendering | — |
-| Quoted reply | ID map unit-tested | quote UI on phone | no map → unquoted |
-| Reaction add/remove | mocked when mapped | emoji display | no map → skipped |
-| Mark read | mocked opt-in | blue ticks / privacy | whole-chat inference never used |
-| View-once / groups / history / calls | — | — | skipped |
+`local pause over` is logged when that pair's next message is accepted.
 
-## Testing (no live WhatsApp required for unit tests)
+### Reactions
 
-```bash
-python -m unittest tests.test_relay -v
-```
+Set `"forward_reactions": true`, add `WEBHOOK_EVENTS=message,message.reaction` to `.env`, then run `docker compose up -d --no-build`. Leave raw events, outgoing events, auto-read and auto-download off.
 
-### Manual two-chat playback (accounts you control)
+### Media
 
-1. Keep `dry_run: true`. Send text both ways; confirm outcomes in relay logs (`outcome=dry_run`) and that GOWA never receives a send.
-2. Set `dry_run: false` for text only. Confirm single delivery each way and that duplicates do not resend.
-3. Enable `forward_media`. Send a photo with caption, a voice note, and a short video from each phone. Confirm the other chat receives them.
-4. Quote a previously forwarded message and reply; confirm the quote appears when the ID map still holds.
-5. With `forward_reactions: true` and webhook events updated, react and remove a reaction on a mapped message.
-6. With `mark_read_on_reply: true`, confirm only after a successful forward; leave it false if you do not want linked-account receipts. Remember GOWA may mark earlier messages in that chat as well.
+Bytes, declared MIME type and any document extension must agree, otherwise nothing is sent. Accepted: JPEG/PNG photos; MP4/MKV/AVI video; Ogg Opus voice notes; Ogg, MP3, M4A, AAC, AMR, WAV, FLAC audio; WebP stickers; and as documents PDF, ZIP, Office/OpenDocument, TXT, CSV and the image, video and audio types above. `max_media_bytes` (default 15 MB) and `media_download_timeout_seconds` apply. The relay only reads GOWA's `statics/media/` path and never follows a URL from a message. GOWA may re-encode voice and stickers.
 
-## ZimaOS upgrade and rollback
+The relay deletes its temporary files. **GOWA keeps its own copy of each downloaded file** in the `gowa_statics` volume. To clear copies older than an hour:
 
-**Upgrade**
+    docker compose exec gowa find /app/statics/media -type f -mmin +60 -delete
 
-1. Copy the new project files onto the host (or extract `WhatsAppNumberProxy-media.zip`), preserving your existing `config.json`, `.env`, and `data/` volume.
-2. Diff `compose.yaml` against your running file; keep your secrets and volume paths.
-3. Rebuild and recreate only the relay first:  
-   `docker compose build relay && docker compose up -d relay`
-4. Confirm `python -m unittest` (or the same tests inside a one-off container) and a dry-run text probe.
-5. If you change GOWA webhook events or image, recreate GOWA after backup of its volumes:  
-   `docker compose up -d gowa`
+### Read receipts
 
-**Rollback**
+The pinned GOWA passes exactly the one message ID to WhatsApp, on the account and chat where it arrived. With read receipts disabled in WhatsApp privacy settings it sends a self-only receipt. A pair can opt out with `"mark_read": false`. Failed, skipped, dry-run and uncertain forwards are never marked. A receipt means the relay forwarded the message, not that anyone saw it. Check on a phone how WhatsApp displays earlier messages.
 
-1. Restore the previous relay image/tag or the previous project tree.
-2. Restore `config.json` if you enabled media flags and want them off again.
-3. `docker compose up -d relay` (and GOWA if you changed it).
-4. Session data in GOWA volumes is left untouched if volumes were not deleted.
+### Delivery, STOP and checks
 
-## Safety and limits
+- Only requests that never reached GOWA (connection refused or name lookup failed) are retried, up to three attempts. Timeouts and server errors are recorded as uncertain and never replayed. `python -m relay.ctl status` shows the counts.
+- STOP and dry run block sends, retries, downloads, reactions and receipts. A request already in flight cannot be recalled.
+- `python -m relay.ctl check-config` validates config and secrets offline. `python -m relay.ctl ready` checks only the local relay and state database, not WhatsApp.
+- Mappings and dedupe survive restarts and expire after `id_map_ttl_seconds` (dedupe is kept at least an hour).
 
-- Forward only from the two approved one-to-one chats. Ignore groups, view-once, history and messages sent by the spare account.
-- Verify webhook signatures, check the exact device, chat and sender, and deduplicate events across restarts. Rate-limit outbound messages and do not automatically retry a send if delivery is uncertain.
-- Keep session files, phone numbers and secrets out of Git. Do not log message bodies or phone numbers. Treat message text as data, never as commands.
-- Use the relay only with accounts you control or chats whose participants have agreed to forwarding. GOWA is unofficial; WhatsApp may restrict its use or change how linked devices work.
+## Testing
 
+    python -m unittest tests.test_relay tests.test_features tests.test_limits
+
+## ZimaOS upgrade
+
+Run in your existing project directory over SSH. The Compose project name `wa-relay` keeps the same pairing volumes. Never use `docker compose down -v`.
+
+    docker compose exec relay python -m relay.ctl stop
+    sleep 180
+    docker compose stop
+    mkdir -m 700 ../wa-backup && cp -a . ../wa-backup/          # contains secrets
+    docker compose run --rm --no-deps -T --entrypoint tar gowa czf - -C /app/storages . > ../wa-backup/gowa-storages.tgz
+    mkdir ../wa-new && unzip WhatsAppNumberProxy-media.zip -d ../wa-new   # adjust the ZIP path
+    diff -u compose.yaml ../wa-new/WhatsappNumberProxy-main/compose.yaml   # keep any local edits
+    cp -a ../wa-new/WhatsappNumberProxy-main/. .
+    docker compose build relay
+    docker compose run --rm --no-deps relay python -m relay.ctl check-config
+    docker compose up -d --no-build
+    docker compose exec relay python -m relay.ctl ready
+
+STOP is still set. To rehearse, set `"dry_run": true` and restart the relay. Then run `docker compose exec relay python -m relay.ctl start`.
+
+## Rollback
+
+    docker compose exec relay python -m relay.ctl stop
+    sleep 180
+    docker compose stop
+    cp -a ../wa-backup/compose.yaml ../wa-backup/compose.pair.yaml ../wa-backup/Dockerfile ../wa-backup/pair.py ../wa-backup/config.json .
+    rm -rf relay && cp -a ../wa-backup/relay .
+    docker compose build relay
+    docker compose up -d --no-build
+    docker compose exec relay python -m relay.ctl start
+
+Keep the current `data/` and both volumes. The old release ignores the new tables, so it does not know what the new one handled; the three-minute wait lets those messages expire (wait longer if you raised `max_message_age_seconds`). The old release supports one pair only.
 
 ## Checking for upstream updates
 
@@ -159,7 +155,7 @@ Environment knobs (optional):
 | `GITHUB_TOKEN` | unset | Optional API token for higher rate limits |
 | `APPLY_UPDATE` | unset | Must be `1` to apply |
 
-There is **no** in-process auto-apply loop. If you want periodic checks, add a host cron that runs `check-update` and notifies you; only apply after review. Local media and multi-route work not yet merged upstream will be overwritten by an apply from GitHub—commit or back up those changes first.
+There is **no** in-process auto-apply loop. If you want periodic checks, add a host cron that runs `check-update` and notifies you; only apply after review. **Do not apply an upstream update until these pair, media and receipt changes are merged there:** they will be overwritten by an apply from GitHub—commit or back up those changes first.
 
 ## Licence
 

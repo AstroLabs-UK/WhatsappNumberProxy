@@ -1,0 +1,18 @@
+{
+  "accounts": {
+    "main": {"device_id": "relay", "jid": "<LINKED_NUMBER_DIGITS>@s.whatsapp.net"}
+  },
+  "pairs": [
+    {"id": "one",
+     "a": {"account": "main", "chat": "<CHAT_A_ID>"},
+     "b": {"account": "main", "chat": "<CHAT_B_ID>"}},
+    {"id": "two",
+     "a": {"account": "main", "chat": "<CHAT_C_ID>"},
+     "b": {"account": "main", "chat": "<CHAT_D_ID>"},
+     "mark_read": false}
+  ],
+  "dry_run": true,
+  "forward_media": false,
+  "forward_reactions": false,
+  "mark_read_on_reply": false
+}
