@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -93,6 +94,7 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     cfg = config.load(os.environ.get("RELAY_CONFIG", "/config/config.json"))
     config.check_alert_events(cfg, os.environ.get("WEBHOOK_EVENTS", "message"))
+    config.check_intake_events(cfg, os.environ.get("WEBHOOK_EVENTS", "message"))
     config.check_typing_events(cfg, os.environ.get("WEBHOOK_EVENTS", "message"),
                                os.environ.get("WHATSAPP_PRESENCE_ON_CONNECT", "unavailable"))
     secret = config.secret("WEBHOOK_SECRET")
@@ -103,6 +105,8 @@ def main():
     log.info("starting pairs=%d dry_run=%s stopped=%s media=%s reactions=%s mark_read=%s",
              len(cfg.pairs), cfg.dry_run, relay.stop_file.exists(), cfg.forward_media,
              cfg.forward_reactions, cfg.mark_read_on_reply)
+    if relay.intake:
+        threading.Thread(target=relay.intake.run, daemon=True, name="message-taking").start()
     make_server(("0.0.0.0", 8080), relay, secret).serve_forever()
 
 

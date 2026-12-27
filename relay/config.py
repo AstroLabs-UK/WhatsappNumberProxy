@@ -56,6 +56,7 @@ class Config:
     breaker_quick_resume_minutes: int = None  # opt-in repeat-trip watch
     breaker_quick_resume_clears_minute: bool = False  # opt-in, with quick resume
     breaker_resume_updates: bool = False  # three reserved system slots
+    intake_route: tuple = None  # fixed assistant endpoint and exclusions
     typing_route: tuple = None  # one direction, same linked account
     routes: dict = field(default_factory=dict)      # (device_id, chat) -> (pair, src, dst)
     accounts: dict = field(default_factory=dict)    # device_id -> account JID
@@ -147,7 +148,7 @@ def parse(data):
     if not isinstance(data, dict):
         raise ValueError("config must be a JSON object")
     options = set(BOOLS) | set(INTS) | {"rate_limit_mode"}
-    unknown = set(data) - options - set(LEGACY_KEYS) - {"accounts", "pairs", "breaker", "typing_from"}
+    unknown = set(data) - options - set(LEGACY_KEYS) - {"accounts", "pairs", "breaker", "typing_from", "message_taking"}
     if unknown:
         raise ValueError(f"unknown config keys: {sorted(unknown)}")
     multi = "pairs" in data or "accounts" in data
@@ -169,6 +170,31 @@ def parse(data):
             raise ValueError("typing_from needs one linked account and an existing endpoint")
         if not multi and typing_route[1] != pairs[0].b:
             raise ValueError("legacy typing_from must name the Instinct endpoint")
+    intake_route = None
+    if "message_taking" in data:
+        raw = data["message_taking"]
+        _keys(raw, {"device_id", "assistant_chat"}, {"excluded_phone_chats", "phone_aliases"},
+              "message_taking")
+        device = _name(raw["device_id"], "message_taking device_id")
+        chat = _jid(raw["assistant_chat"], "message_taking assistant_chat")
+        route = routes.get((device, chat))
+        if not route or route[2].device_id != device or (not multi and route[1] != pairs[0].b):
+            raise ValueError("message_taking needs the assistant endpoint of an existing same-device pair")
+        aliases = raw.get("excluded_phone_chats", [])
+        if not isinstance(aliases, list) or len(aliases) > 32:
+            raise ValueError("message_taking excluded_phone_chats must be a list of up to 32 phone JIDs")
+        aliases = frozenset(_jid(a, "excluded phone chat", True) for a in aliases)
+        configured = frozenset(end for _, end in routes)
+        # A LID is not a phone number. Require an explicit binding for every
+        # configured LID so its phone representation is never taken as a stranger.
+        bindings = raw.get("phone_aliases", {})
+        lids = {jid for jid in configured if jid.endswith("@lid")}
+        if not isinstance(bindings, dict) or set(bindings) != lids:
+            raise ValueError("message_taking phone_aliases must bind each configured LID to its phone JID")
+        phones = {_jid(phone, "message_taking phone alias", True) for phone in bindings.values()}
+        if len(phones) != len(bindings) or phones & (configured | set(accounts.values())):
+            raise ValueError("message_taking phone aliases must be distinct from configured chats")
+        intake_route = (route[1], configured | aliases | phones | frozenset(accounts.values()))
     breaker = {}
     if "breaker" in data:
         raw = data["breaker"]
@@ -232,7 +258,7 @@ def parse(data):
                 raise ValueError("resume_updates requires quick_resume_minutes and its bound routes")
             breaker["breaker_resume_updates"] = updates
     cfg = Config(pairs=pairs, legacy=not multi, routes=routes, accounts=accounts,
-                 typing_route=typing_route, **breaker,
+                 typing_route=typing_route, intake_route=intake_route, **breaker,
                  **{k: v for k, v in data.items() if k in options})
     for key in BOOLS:
         if type(getattr(cfg, key)) is not bool:
@@ -283,3 +309,8 @@ def check_typing_events(cfg, event_names, presence_on_connect):
             raise ValueError("typing_from needs message and chat_presence webhook events")
         if presence_on_connect != "available":
             raise ValueError("typing_from needs explicit WHATSAPP_PRESENCE_ON_CONNECT=available")
+
+
+def check_intake_events(cfg, event_names):
+    if cfg.intake_route and not cfg.dry_run and "message" not in event_names.split(","):
+        raise ValueError("message_taking needs message webhook events")

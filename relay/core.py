@@ -1,5 +1,6 @@
-"""Decides what may be forwarded. Message content is only ever copied, never
-interpreted. Nothing here logs a body, a phone number or a message ID."""
+"""Decides what may be forwarded. Ordinary traffic is copied, never interpreted.
+The opt-in third-party path handles a fixed dialogue with no AI or commands.
+Nothing here logs a body, a phone number or a message ID."""
 import hashlib
 import hmac
 import json
@@ -15,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import media, same_chat
+from .intake import MessageTaking
 from .typing_mirror import TypingMirror
 from .breaker import Breaker, quick_state
 
@@ -118,6 +120,10 @@ def settled_at(db, max_age):
         value = db.execute("SELECT MAX(at) FROM v2_quota WHERE live=1").fetchone()[0]
         if value is not None:
             until = max(until, value + QUOTA_HORIZON)
+    if "v2_intake_attempt" in tables:
+        value = db.execute("SELECT MAX(at) FROM v2_intake_attempt").fetchone()[0]
+        if value is not None:
+            until = max(until, value + QUOTA_HORIZON)
     for table, column in (("v2_cooldown", "until"), ("v2_meta", "value")):
         if table not in tables:
             continue
@@ -179,6 +185,8 @@ class Relay:
         self.breaker = Breaker(cfg, self.db, self.lock, clock, self._hash, self.stop_file,
                                notifier, ack_secret, hash_key)
         self.typing = TypingMirror(self) if cfg.typing_route and not cfg.dry_run and gowa else None
+        self.intake = (MessageTaking(self) if cfg.intake_route and not cfg.dry_run
+                       and gowa is not None else None)
         self._deliver_alert()
 
     def _deliver_alert(self):
@@ -314,6 +322,8 @@ class Relay:
             until = max(until, now + wait)
             self.db.execute("INSERT OR REPLACE INTO v2_cooldown VALUES (?,?,?)",
                             (account, until, strikes))
+            if self.intake and self.intake.assistant.account_jid == jid:
+                self.intake.invalidate(until)
         log.warning("provider throttle: account=#%d code=%s pause_ends=%s",
                     self._account_no(jid), code, _utc(until))
 
@@ -445,6 +455,8 @@ class Relay:
             return "not_a_message"
         accepted = self._accept(event)
         if isinstance(accepted, str):
+            if self.intake and accepted == "chat_not_allowed" and name == "message":
+                return self.intake.handle(event)
             return accepted
         try:
             if name == "message.reaction":

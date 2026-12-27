@@ -22,6 +22,7 @@ def check_config(path):
     try:
         cfg = config.load(path)
         config.check_alert_events(cfg, os.environ.get("WEBHOOK_EVENTS", "message"))
+        config.check_intake_events(cfg, os.environ.get("WEBHOOK_EVENTS", "message"))
         config.check_typing_events(cfg, os.environ.get("WEBHOOK_EVENTS", "message"),
                                    os.environ.get("WHATSAPP_PRESENCE_ON_CONNECT", "unavailable"))
         for name in ("GOWA_PASSWORD", "WEBHOOK_SECRET"):
@@ -54,6 +55,8 @@ def check_config(path):
               "the reaction never resumes forwarding")
     if cfg.typing_route:
         print("typing mirror configured for one direction; handset support unverified")
+    if cfg.intake_route:
+        print("message taking configured; third-party transport and assistant handling need a live test")
     if cfg.forward_reactions:
         print("reactions also need WEBHOOK_EVENTS=message,message.reaction for gowa")
 
@@ -298,6 +301,10 @@ def start_forwarding(stop_file, now=None):
                             token = None
                     db.execute("UPDATE v2_resume_notice SET delivery='blocked', token=NULL "
                                "WHERE delivery='awaiting_start'")
+                if stop_file.exists() and db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE name='v2_intake_attempt'").fetchone():
+                    db.execute("INSERT OR REPLACE INTO v2_meta VALUES ('intake_resume_at',?)",
+                               (str(now),))
                 stop_file.unlink(missing_ok=True)
                 return token
         except (sqlite3.Error, OSError):
