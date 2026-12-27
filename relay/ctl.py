@@ -19,6 +19,7 @@ def check_config(path):
     """Offline: reads the file and environment only. Prints no identifiers."""
     try:
         cfg = config.load(path)
+        config.check_alert_events(cfg, os.environ.get("WEBHOOK_EVENTS", "message"))
         for name in ("GOWA_PASSWORD", "WEBHOOK_SECRET"):
             config.secret(name)
     except (OSError, ValueError, TypeError) as exc:
@@ -33,6 +34,9 @@ def check_config(path):
              if cfg.rate_limit_mode == "per_minute" else f"per_hour={cfg.max_per_hour} ") +
           f"dry_run={cfg.dry_run} media={cfg.forward_media} "
           f"reactions={cfg.forward_reactions} mark_read={cfg.mark_read_on_reply}")
+    if cfg.breaker_alert_endpoint:
+        print("same-chat alert configured, with 1 extra send a minute for the alert only; "
+              "handset delivery is not guaranteed")
     if cfg.forward_reactions:
         print("reactions also need WEBHOOK_EVENTS=message,message.reaction for gowa")
 
@@ -96,8 +100,9 @@ def breaker_check(data_dir, config_path, now=None):
     """Read-only safety check before a resume. Returns (trip row, list of problems)."""
     now = time.time() if now is None else now
     failures = []
+    cfg = None
     try:
-        config.load(config_path)
+        cfg = config.load(config_path)
     except (OSError, ValueError, TypeError):
         failures.append("config is invalid")
     try:
@@ -109,6 +114,10 @@ def breaker_check(data_dir, config_path, now=None):
             hold = db.execute("SELECT value FROM v2_meta WHERE name='hold_until'").fetchone()
             if hold and float(hold[0]) > now:
                 failures.append("a transition hold is active")
+            if row and row[3] == "sending":
+                failures.append("the breaker alert may still be in flight")
+            if db.execute("SELECT 1 FROM v2_cooldown WHERE until>?", (now,)).fetchone():
+                failures.append("a provider cooldown is active")
             if any(db.execute(f"SELECT 1 FROM {table} WHERE status='pending'").fetchone()
                    for table in ("v2_seen", "v2_reaction")):
                 failures.append("a send is unfinished; wait, or restart the relay")
@@ -123,25 +132,48 @@ def breaker_check(data_dir, config_path, now=None):
     return row, failures
 
 
-def breaker_resume(data_dir, config_path, trip, now=None):
+def breaker_resume(data_dir, config_path, trip, now=None, *, confirm_fixed=False):
     """Clear one named trip and its traffic counts. STOP and all other state stay."""
     now = time.time() if now is None else now
-    row, failures = breaker_check(data_dir, config_path, now)
-    if failures or row[0] != trip:
-        for failure in failures or ["that is not the current trip id"]:
-            print(f"refused: {failure}")
-        return False
-    db = sqlite3.connect(data_dir / "state.db")
     try:
-        with db:
-            if not db.execute("UPDATE v2_trip SET resumed_at=? WHERE trip=? AND "
-                              "resumed_at IS NULL", (now, trip)).rowcount:
+        # mode=rw never creates a missing database.
+        db = sqlite3.connect(f"{(data_dir / 'state.db').resolve().as_uri()}?mode=rw",
+                             uri=True, isolation_level=None)
+        try:
+            # The write lock is held from the final check to the commit, so no hold,
+            # cooldown, send or trip can be recorded in between.
+            db.execute("BEGIN IMMEDIATE")
+            row, failures = breaker_check(data_dir, config_path, now)
+            if not failures and config.load(config_path).breaker_alert_endpoint \
+                    and not confirm_fixed:
+                failures.append("explicit confirmation required after the loop cause is fixed")
+            if failures or row[0] != trip:
+                for failure in failures or ["that is not the current trip id"]:
+                    print(f"refused: {failure}")
                 return False
+            db.execute("UPDATE v2_trip SET resumed_at=? WHERE trip=?", (now, trip))
             db.execute("DELETE FROM v2_traffic")
-    finally:
-        db.close()
+            db.execute("COMMIT")
+        finally:
+            db.close()          # rolls back anything not committed
+    except (OSError, ValueError, TypeError, sqlite3.Error):
+        print("refused: state or config could not be read, or is busy")
+        return False
     print("breaker cleared. STOP is still set: run start when you are ready.")
     return True
+
+
+def hold_ends(data_dir):
+    """End of a recorded transition hold, or 0."""
+    try:
+        db = _database(data_dir)
+        try:
+            row = db.execute("SELECT value FROM v2_meta WHERE name='hold_until'").fetchone()
+        finally:
+            db.close()
+        return float(row[0]) if row else 0.0
+    except (sqlite3.Error, ValueError):
+        return 0.0
 
 
 def problems(data_dir):
@@ -166,8 +198,22 @@ def main():
     command = sys.argv[1] if len(sys.argv) >= 2 else ""
     stop_file = Path(os.environ.get("RELAY_DATA", "/data")) / "STOP"
     if command == "stop":
-        stop_file.touch(mode=0o600)
+        stop_file.write_bytes(b"")          # hard STOP, never a breaker notification permit
     elif command == "start":
+        # Removing STOP during a hold would let forwarding begin by itself when it ends.
+        if hold_ends(stop_file.parent) > time.time():
+            sys.exit("refused: a transition hold is active; STOP left as it was. "
+                     "Check status and run start after the hold ends.")
+        if (stop_file.parent / "state.db").exists():
+            try:
+                db = _database(stop_file.parent)
+                try:
+                    if active_trip(db):
+                        sys.exit("refused: breaker is still latched; STOP unchanged")
+                finally:
+                    db.close()
+            except sqlite3.Error:
+                sys.exit("refused: state could not be checked; STOP unchanged")
         stop_file.unlink(missing_ok=True)
     elif command == "check-config":
         check_config(sys.argv[2] if len(sys.argv) > 2
@@ -179,16 +225,17 @@ def main():
     elif command in ("breaker-check", "breaker-resume"):
         path = os.environ.get("RELAY_CONFIG", "/config/config.json")
         if command == "breaker-resume":
-            if len(sys.argv) != 3:
-                sys.exit("usage: breaker-resume <trip id from breaker-check>")
-            sys.exit(0 if breaker_resume(stop_file.parent, path, sys.argv[2]) else 1)
+            if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[3] != "--confirm-fixed"):
+                sys.exit("usage: breaker-resume <trip id from breaker-check> [--confirm-fixed]")
+            sys.exit(0 if breaker_resume(stop_file.parent, path, sys.argv[2],
+                                      confirm_fixed=len(sys.argv) == 4) else 1)
         row, failures = breaker_check(stop_file.parent, path)
         if row:
             print(describe(row))
         for failure in failures:
             print(f"FAIL: {failure}")
         if not failures:
-            print(f"PASS. Fix the cause of the loop, then run: breaker-resume {row[0]}")
+            print(f"PASS. Fix the cause of the loop, then run: breaker-resume {row[0]} --confirm-fixed")
         sys.exit(1 if failures else 0)
     elif command == "ready":
         ok = ready(stop_file.parent)

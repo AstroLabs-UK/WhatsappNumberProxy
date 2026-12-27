@@ -36,6 +36,16 @@ class Gowa:
             raise RuntimeError("GOWA did not confirm the send")
         return reply["results"]["message_id"]
 
+    def ready_for(self, endpoint):
+        path = "/devices/" + urllib.parse.quote(endpoint.device_id, safe="") + "/status"
+        result = self.request("GET", path, device_id=endpoint.device_id)
+        status = result.get("results") or {}
+        return (result.get("code") == "SUCCESS"
+                and status.get("device_id") == endpoint.device_id
+                and status.get("jid") == endpoint.account_jid
+                and status.get("is_connected") is True
+                and status.get("is_logged_in") is True)
+
     def send_text(self, jid, text, idempotency_key, reply_message_id=None, device_id=None):
         body = {"phone": jid, "message": text}
         if reply_message_id:

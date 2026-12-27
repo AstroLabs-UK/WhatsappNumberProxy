@@ -51,6 +51,7 @@ class Config:
     breaker_forwards: int = None          # None: sustained-traffic breaker off
     breaker_window_minutes: int = None
     breaker_operator: str = None          # who may acknowledge an alert
+    breaker_alert_endpoint: Endpoint = None  # explicit existing one-to-one endpoint
     routes: dict = field(default_factory=dict)      # (device_id, chat) -> (pair, src, dst)
     accounts: dict = field(default_factory=dict)    # device_id -> account JID
 
@@ -155,7 +156,7 @@ def parse(data):
     breaker = {}
     if "breaker" in data:
         raw = data["breaker"]
-        _keys(raw, {"forwards", "window_minutes"}, {"operator"}, "breaker")
+        _keys(raw, {"forwards", "window_minutes"}, {"operator", "same_chat_alert"}, "breaker")
         for key, ceiling in (("forwards", 100_000), ("window_minutes", 1440)):
             if type(raw[key]) is not int or not 1 <= raw[key] <= ceiling:
                 raise ValueError(f"breaker {key} must be a whole number from 1 to {ceiling}")
@@ -166,6 +167,17 @@ def parse(data):
         breaker = {"breaker_forwards": raw["forwards"],
                    "breaker_window_minutes": raw["window_minutes"],
                    "breaker_operator": operator}
+        if "same_chat_alert" in raw:
+            target = raw["same_chat_alert"]
+            _keys(target, {"device_id", "chat"}, set(), "same_chat_alert")
+            device = _name(target["device_id"], "same_chat_alert device_id")
+            chat = _jid(target["chat"], "same_chat_alert chat")
+            if operator is not None or data.get("rate_limit_mode") != "per_minute":
+                raise ValueError("same_chat_alert uses the endpoint as operator and needs per_minute mode")
+            route = routes.get((device, chat))
+            if route is None:
+                raise ValueError("same_chat_alert must name one existing endpoint")
+            breaker["breaker_alert_endpoint"] = route[1]
     cfg = Config(pairs=pairs, legacy=not multi, routes=routes, accounts=accounts, **breaker,
                  **{k: v for k, v in data.items() if k in options})
     for key in BOOLS:
@@ -203,3 +215,9 @@ def secret(name):
     if len(value) < 24 or "replace" in value.lower():
         raise ValueError(f"{name} must be set to a random value of 24+ characters")
     return value
+
+
+def check_alert_events(cfg, event_names):
+    if cfg.breaker_alert_endpoint and not cfg.dry_run:
+        if not {"message", "message.reaction"} <= set(event_names.split(",")):
+            raise ValueError("same_chat_alert needs message and message.reaction webhook events")

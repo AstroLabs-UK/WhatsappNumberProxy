@@ -46,6 +46,7 @@ services:
     environment:
       GOWA_PASSWORD: "${GOWA_PASSWORD:?}"
       WEBHOOK_SECRET: "${WEBHOOK_SECRET:?}"
+      WEBHOOK_EVENTS: "${WEBHOOK_EVENTS:-message}"
     volumes:
       - ./config.json:/config/config.json:ro
       - ./data:/data

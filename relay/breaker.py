@@ -7,8 +7,10 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import re
 import secrets
+import tempfile
 
 log = logging.getLogger("relay")
 
@@ -56,9 +58,10 @@ def active_trip(db):
 
 def describe(row):
     trip, _, pair, delivery, acked = row
-    alert = {"delivered": "delivered", "not_sent": "FAILED (not sent)",
+    alert = {"delivered": "delivered", "accepted": "accepted by GOWA (handset delivery unverified)", "not_sent": "FAILED (not sent)",
              "uncertain": "UNKNOWN (may or may not have arrived)",
              "no_notifier": "NOT SENT (no notifier configured)",
+             "blocked": "NOT SENT (guard or transport unavailable)",
              "pending": "NOT SENT yet", "sending": "in progress"}.get(delivery, "UNKNOWN")
     return (f"breaker: TRIPPED trip={trip} pair=#{pair} alert={alert} "
             f"acknowledged={'yes' if acked else 'no'}")
@@ -78,7 +81,9 @@ class Breaker:
             # After a crash, unfinished forwards may have happened: count them.
             db.execute("UPDATE v2_traffic SET done=1 WHERE done=0")
             db.execute("UPDATE v2_trip SET delivery='uncertain' WHERE delivery='sending'")
+        self.local_stop = None
         self.check()
+        self.local_stop = None     # recovery may latch, but never sends a same-chat alert
 
     @property
     def enabled(self):
@@ -95,15 +100,18 @@ class Breaker:
             (pair_key, since)).fetchone()[0]
 
     def full(self, pair):
-        """Before a forward: N are already counted or in flight, so trip instead."""
+        """Limit in-flight work without mistaking reservations for sent messages."""
         if not self.enabled:
             return False
         with self.lock:
-            if self._count(self.hash(pair.id)) \
-                    < self.cfg.breaker_forwards:
-                return False
-            self._trip(self.cfg.pairs.index(pair) + 1)
-            return True
+            pair_key = self.hash(pair.id)
+            if self._count(pair_key, " AND done=1") >= self.cfg.breaker_forwards:
+                self._trip(self.cfg.pairs.index(pair) + 1)
+                return True
+            since = self.clock() - self.cfg.breaker_window_minutes * 60
+            used = self.db.execute("SELECT COUNT(*) FROM v2_traffic WHERE pair=? "
+                                   "AND (done=0 OR at>?)", (pair_key, since)).fetchone()[0]
+            return used >= self.cfg.breaker_forwards
 
     def reserve(self, key, pair):
         if self.enabled:
@@ -135,11 +143,27 @@ class Breaker:
         with self.lock:
             if active_trip(self.db):
                 return
-            # STOP as well, so that a version without this breaker stays paused.
-            self.stop_file.touch(mode=0o600)
-            with self.db:       # the alert is saved before any delivery attempt
+            # Keep STOP for manual stops and rollback. An alert may accompany only
+            # a fresh breaker-owned STOP, never one we found already set.
+            trip = secrets.token_hex(12)
+            if self.cfg.breaker_alert_endpoint is not None:
+                with tempfile.NamedTemporaryFile(dir=self.stop_file.parent,
+                                                 mode="w", encoding="ascii") as marker:
+                    marker.write(trip)
+                    marker.flush()
+                    os.fsync(marker.fileno())
+                    mark = os.fstat(marker.fileno())
+                    try:
+                        # Publish the complete marker atomically without replacing a hard STOP.
+                        os.link(marker.name, self.stop_file)
+                        self.local_stop = (trip, mark.st_ino, mark.st_mtime_ns)
+                    except FileExistsError:
+                        pass
+            else:
+                self.stop_file.touch(mode=0o600)
+            with self.db:
                 self.db.execute("INSERT INTO v2_trip VALUES (?,?,?,NULL,'pending',NULL,NULL)",
-                                (secrets.token_hex(4), self.clock(), pair_number))
+                                (trip, self.clock(), pair_number))
         log.error("sustained-traffic breaker tripped: pair=#%d; paused until "
                   "breaker-resume and start", pair_number)
 

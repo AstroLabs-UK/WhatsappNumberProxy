@@ -20,7 +20,7 @@ def verified(secret, headers, body, now):
     """GOWA signs '<timestamp>.<raw body>' on every delivery attempt."""
     stamp = headers.get("X-Webhook-Timestamp", "")
     given = headers.get("X-Webhook-Signature-256", "")
-    if not (stamp.isascii() and stamp.isdigit()) or abs(now - int(stamp)) > MAX_SIGNATURE_AGE:
+    if not (0 < len(stamp) <= 12 and stamp.isascii() and stamp.isdigit()) or abs(now - int(stamp)) > MAX_SIGNATURE_AGE:
         return False
     want = "sha256=" + hmac.new(secret.encode(), stamp.encode() + b"." + body,
                                 hashlib.sha256).hexdigest()
@@ -79,6 +79,7 @@ def main():
     os.umask(0o077)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     cfg = config.load(os.environ.get("RELAY_CONFIG", "/config/config.json"))
+    config.check_alert_events(cfg, os.environ.get("WEBHOOK_EVENTS", "message"))
     secret = config.secret("WEBHOOK_SECRET")
     gowa = Gowa(os.environ.get("GOWA_URL", "http://gowa:3000"), "relay",
                 config.secret("GOWA_PASSWORD"))

@@ -88,7 +88,7 @@ The pinned GOWA passes exactly the one message ID to WhatsApp, on the account an
 
 ## Testing
 
-    python -m unittest tests.test_relay tests.test_features tests.test_limits tests.test_transitions tests.test_breaker
+    python -m unittest tests.test_relay tests.test_features tests.test_limits tests.test_transitions tests.test_breaker tests.test_same_chat
 
 ## Sustained-traffic breaker (off unless configured)
 
@@ -96,15 +96,43 @@ A loop whose text keeps changing passes dedupe and echo checks, and a per-minute
 
     "breaker": {"forwards": <N>, "window_minutes": <W>}
 
-The Nth forward is delivered; nothing after it is. Dry runs are not counted. A trip is saved to disk, sets STOP and survives restarts. Messages arriving while paused are dropped, never queued or replayed.
+The Nth sent or uncertain forward trips the breaker. In-flight sends temporarily use breaker capacity, but do not trip the breaker merely because they were reserved. New events arriving at that capacity are dropped, not queued, even if a reservation later fails. Dry runs are not counted. A trip is saved to disk, sets STOP and survives restarts. No messages that arrived during a pause are replayed.
 
-**Alert.** One per trip. No notifier or thumbs-up adapter is included, so status shows `NOT SENT (no notifier configured)`; watch `ctl status` or the log.
+**Experimental same-chat alert (off unless opted in).** For `per_minute`
+mode only, `breaker.same_chat_alert` may name a single existing route endpoint
+with `device_id` and `chat`. It cannot add a route. Verify that this is the
+operator's own one-to-one chat on the same linked account used today; the
+receiver will accept no alternate ID, device or conversation. Leave the
+ordinary `forward_reactions` switch unchanged. Subscribe GOWA to `message` and
+`message.reaction` in `WEBHOOK_EVENTS`; keep the existing webhook authentication
+and network restrictions. Do not enable on production before verifying the
+actual handset and reaction event in a supervised test.
+
+On a fresh local breaker trip the relay may send one fixed notice with no chat
+content through the existing GOWA link. The notice has its own slot: one send
+a minute on top of the pair and account limits, usable by nothing else, and it
+takes no ordinary slot. With limits of 10 that is at most 11 a minute. Each
+trip gets one attempt. A second trip within a minute of an alert stays silent.
+If the session is not connected and logged in to the expected account, or a
+provider cooldown, transition hold or hard STOP is active, the alert is skipped
+and the relay stays paused. It does not retry, send after restart, or contact
+anyone else. `ctl status` distinguishes accepted by GOWA (not handset
+confirmation), not sent, and uncertain. Same chat cannot alert you when the
+sending path itself is down; check status separately. The breaker can only trip
+if N is no more than the sends the limits allow in W minutes (10 × W).
+
+A thumbs-up on that alert from the exact bound chat, account and device records
+acknowledgement once. It is not forwarded, cannot restart the relay, and does
+not resend anything. The stop applies relay-wide; only the explicitly named
+operator sees the notice. If the feature is off, no real notifier is used.
 
 **Resume**, after fixing the cause:
 
     docker compose exec relay python -m relay.ctl breaker-check
     docker compose exec relay python -m relay.ctl breaker-resume <trip id>
     docker compose exec relay python -m relay.ctl start
+
+For an enabled same-chat alert, use `breaker-resume <trip id> --confirm-fixed` only after checking the cause and getting the operator's separate go-ahead. Thumbs-up is not that go-ahead.
 
 `breaker-resume` clears only the latch and the breaker's counts. STOP, quotas, dedupe and cooldowns stay. `start` alone never resumes a tripped relay.
 

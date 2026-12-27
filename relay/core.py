@@ -14,7 +14,7 @@ import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import media
+from . import media, same_chat
 from .breaker import Breaker
 
 log = logging.getLogger("relay")
@@ -113,6 +113,10 @@ def settled_at(db, max_age):
             until = max(until, newest + max_age + 60)
         if counted is not None:
             until = max(until, counted + QUOTA_HORIZON)
+    if "v2_quota" in tables:
+        value = db.execute("SELECT MAX(at) FROM v2_quota WHERE live=1").fetchone()[0]
+        if value is not None:
+            until = max(until, value + QUOTA_HORIZON)
     for table, column in (("v2_cooldown", "until"), ("v2_meta", "value")):
         if table not in tables:
             continue
@@ -158,6 +162,7 @@ class Relay:
             self.db.execute(
                 "CREATE TABLE IF NOT EXISTS v2_cooldown (account TEXT PRIMARY KEY, "
                 "until REAL, strikes INTEGER)")
+            same_chat.recover(self)
             self.db.execute("UPDATE v2_quota SET done=1 WHERE done=0")
             unfinished = sum(self.db.execute(
                 f"UPDATE {t} SET status='uncertain' WHERE status='pending'").rowcount
@@ -169,7 +174,13 @@ class Relay:
         self._backfill_quota()
         self.breaker = Breaker(cfg, self.db, self.lock, clock, self._hash, self.stop_file,
                                notifier, ack_secret, hash_key)
-        self.breaker.deliver()      # only an alert that was never attempted
+        self._deliver_alert()
+
+    def _deliver_alert(self):
+        if self.cfg.breaker_alert_endpoint is not None:
+            same_chat.deliver(self)
+        else:
+            self.breaker.deliver()
 
     # -- helpers ---------------------------------------------------------
     def _hash(self, *parts):
@@ -318,7 +329,10 @@ class Relay:
             # An unfinished send stays counted however long it takes.
             times = sorted(at if done else now for at, done in self.db.execute(
                 f"SELECT at, done FROM v2_quota WHERE {scope}=? AND live=? "
-                "AND (done=0 OR at>?)", (value, int(not self.cfg.dry_run), now - 60)))
+                "AND (done=0 OR at>?) "
+                # The breaker alert has its own slot (same_chat).
+                "AND key NOT IN (SELECT key FROM v2_alert_quota)",
+                (value, int(not self.cfg.dry_run), now - 60)))
             times = sorted(times + self._previous("at>?", now - 60))
             if len(times) >= cap:
                 full.append((times[len(times) - cap] + 60, scope))
@@ -405,7 +419,7 @@ class Relay:
             return "not_a_message"
         name = event.get("event")
         if name == "message.reaction":
-            if not self.cfg.forward_reactions:
+            if not (self.cfg.forward_reactions or self.cfg.breaker_alert_endpoint):
                 return "reactions_disabled"
         elif name != "message":
             return "not_a_message"
@@ -415,10 +429,15 @@ class Relay:
         try:
             if name == "message.reaction":
                 with self.reaction_lock:
+                    outcome = same_chat.acknowledge(self, *accepted)
+                    if outcome is not None:
+                        return outcome
+                    if not self.cfg.forward_reactions:
+                        return "reactions_disabled"
                     return self._reaction(*accepted)
             return self._message(*accepted)
         finally:
-            self.breaker.deliver()
+            self._deliver_alert()
 
     def _classify(self, p):
         """Returns (kind, text_or_caption) or (None, reason)."""
@@ -684,7 +703,7 @@ class Relay:
                      self._account_no(dst.account_jid), _utc(self._cooling(dst.account_jid)))
             return "provider_paused"
         if self.breaker.full(pair):
-            return "breaker_paused"
+            return "breaker_paused" if self.breaker.latched() else "breaker_capacity"
         if self.cfg.rate_limit_mode == "per_minute":
             return "rate_paused" if self._minute_pause(pair, dst.account_jid, now) else "pending"
         # hourly mode: global limits with a latched breaker.
@@ -711,7 +730,7 @@ class Relay:
         if not self.cfg.dry_run and self._cooling(dst.account_jid):
             return "provider_paused"
         if self.breaker.full(pair):
-            return "breaker_paused"
+            return "breaker_paused" if self.breaker.latched() else "breaker_capacity"
         if self.cfg.rate_limit_mode == "per_minute":
             return "rate_paused" if self._minute_pause(pair, dst.account_jid, now) else "pending"
         for window, limit in ((60, self.cfg.max_per_minute), (3600, self.cfg.max_per_hour)):
