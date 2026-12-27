@@ -338,7 +338,8 @@ class Relay:
                 "AND (done=0 OR at>?) "
                 # Breaker notices have separate slots (same_chat).
                 "AND key NOT IN (SELECT key FROM v2_alert_quota) "
-                "AND NOT EXISTS (SELECT 1 FROM v2_ack_notice WHERE quota_key=v2_quota.key)",
+                "AND NOT EXISTS (SELECT 1 FROM v2_ack_notice WHERE quota_key=v2_quota.key) "
+                "AND NOT EXISTS (SELECT 1 FROM v2_resume_notice WHERE quota_key=v2_quota.key)",
                 (value, int(not self.cfg.dry_run), now - 60))
                 if key not in self.cleared_keys)
             times = sorted(times + self._previous("at>?", max(now - 60, self.cleared_at)))

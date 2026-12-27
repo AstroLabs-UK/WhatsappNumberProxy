@@ -55,6 +55,7 @@ class Config:
     breaker_ack_endpoint: Endpoint = None    # explicit counterpart of the alert endpoint
     breaker_quick_resume_minutes: int = None  # opt-in repeat-trip watch
     breaker_quick_resume_clears_minute: bool = False  # opt-in, with quick resume
+    breaker_resume_updates: bool = False  # three reserved system slots
     typing_route: tuple = None  # one direction, same linked account
     routes: dict = field(default_factory=dict)      # (device_id, chat) -> (pair, src, dst)
     accounts: dict = field(default_factory=dict)    # device_id -> account JID
@@ -171,7 +172,8 @@ def parse(data):
     breaker = {}
     if "breaker" in data:
         raw = data["breaker"]
-        _keys(raw, {"forwards", "window_minutes"}, {"operator", "same_chat_alert", "ack_notice_to", "quick_resume_minutes", "quick_resume_clears_minute"},
+        _keys(raw, {"forwards", "window_minutes"}, {"operator", "same_chat_alert", "ack_notice_to", "quick_resume_minutes",
+               "quick_resume_clears_minute", "resume_updates"},
               "breaker")
         for key, ceiling in (("forwards", 100_000), ("window_minutes", 1440)):
             if type(raw[key]) is not int or not 1 <= raw[key] <= ceiling:
@@ -222,6 +224,13 @@ def parse(data):
             if clears and breaker.get("breaker_quick_resume_minutes", 0) < 10:
                 raise ValueError("quick_resume_clears_minute needs quick_resume_minutes of at least 10")
             breaker["breaker_quick_resume_clears_minute"] = clears
+        if "resume_updates" in raw:
+            updates = raw["resume_updates"]
+            if type(updates) is not bool:
+                raise ValueError("resume_updates must be true or false")
+            if updates and "quick_resume_minutes" not in raw:
+                raise ValueError("resume_updates requires quick_resume_minutes and its bound routes")
+            breaker["breaker_resume_updates"] = updates
     cfg = Config(pairs=pairs, legacy=not multi, routes=routes, accounts=accounts,
                  typing_route=typing_route, **breaker,
                  **{k: v for k, v in data.items() if k in options})

@@ -4,10 +4,11 @@ import hmac
 import json
 import logging
 import os
+import re
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import config
+from . import config, same_chat
 from .core import Relay
 from .gowa import Gowa
 
@@ -42,6 +43,16 @@ def make_server(address, relay, secret):
                 length = int(self.headers.get("Content-Length", ""))
             except ValueError:
                 return self.reply(411)
+            if self.path == "/resume-notice":
+                # Never callable from the Compose network. Requires a one-shot ticket
+                # written to the local state DB by the supported operator start command.
+                if self.client_address[0] != "127.0.0.1" or length != 48:
+                    return self.reply(404)
+                token = self.rfile.read(length)
+                if not re.fullmatch(rb"[0-9a-f]{48}", token):
+                    return self.reply(404)
+                result = same_chat.deliver_resume(relay, token=token.decode("ascii"))
+                return self.reply(200, result.encode("ascii"))
             if self.path != "/webhook" or not 0 < length <= MAX_BODY:
                 return self.reply(404 if self.path != "/webhook" else 413)
             body = self.rfile.read(length)
@@ -60,10 +71,12 @@ def make_server(address, relay, secret):
             log.info("outcome=%s", outcome)
             self.reply(200)
 
-        def reply(self, code):
+        def reply(self, code, body=b""):
             self.send_response(code)
-            self.send_header("Content-Length", "0")
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
+            if body:
+                self.wfile.write(body)
 
         def log_message(self, *args):
             pass

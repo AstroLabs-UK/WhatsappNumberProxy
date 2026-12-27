@@ -289,7 +289,36 @@ notice has its own slot.
 To turn it off, remove the line. Remove it before going back to an older
 version, which rejects unknown `breaker` keys.
 
-Remove `quick_resume_minutes` (and `quick_resume_clears_minute`) to go back to acknowledgement-only behavior.
+**Optional: repeat warning and messages after resume.** Add `"resume_updates": true`
+inside `breaker`, alongside the existing `quick_resume_minutes` and bound alert
+and review routes. It is off by default. The option reserves three independent
+one-send-per-minute slots per pair and per sending account:
+
+- A fallback just for a repeat-trip warning when the normal alert slot is used.
+  The repeat trip still stays paused for review. Its review notice uses its old slot.
+- One for the fixed message "The relay has been reset. You can type again."
+  after a successful thumbs-up resume.
+- One for the same fixed message after an approved `breaker-resume` followed by
+  `ctl start`. Clearing the latch alone sends nothing. Starting after an ordinary
+  STOP sends nothing. The two resume notices cannot use each other's slots.
+
+Both resume notices go to `same_chat_alert`, never to the review endpoint. If
+ordinary forwarding is still at its cap, the running relay waits up to about a
+minute for a slot before trying the single notice. It checks the bound link again,
+and cancels if stopped, tripped again, held, cooled down, or no longer safe. A
+stop followed by another start does not bring a canceled notice back. No notice
+is retried after a send attempt or replayed after restart. `ctl start` reports
+the manual handoff outcome, and `ctl status` shows the latest recorded result.
+Provider acceptance does not confirm handset delivery. Use the app to check if
+no notice arrives.
+
+Ordinary pair and account limits, breaker thresholds and existing settings do
+not change. If `quick_resume_clears_minute` is enabled, its existing burst
+allowance still applies; the new slots add only these fixed messages. Remove
+`resume_updates` before rolling back to a version that does not know that key;
+follow the safe rollback procedure below.
+
+Remove `quick_resume_minutes` (and `quick_resume_clears_minute` and `resume_updates`) to go back to acknowledgement-only behavior.
 Changing or disabling this setting does not clear a latched trip. Keep `data/`
 and the existing config/route secrets on upgrade. Test both trips under supervision
 before relying on quick resume on a real handset.

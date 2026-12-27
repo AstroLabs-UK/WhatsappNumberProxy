@@ -2,6 +2,7 @@
 prepare-rollback | breaker-check |
 breaker-resume <trip> | chats [device_id] | check-update | update"""
 import os
+import secrets
 import sqlite3
 import sys
 import time
@@ -40,6 +41,8 @@ def check_config(path):
     if cfg.breaker_alert_endpoint:
         print("same-chat alert configured, with 1 extra send a minute for the alert only; "
               "handset delivery is not guaranteed")
+    if cfg.breaker_resume_updates:
+        print("resume updates on: separate repeat-alert, quick-resume and manual-resume slots")
     if cfg.breaker_quick_resume_minutes:
         print(f"quick resume on: one thumbs-up resume, then repeat trips held for review "
               f"for {cfg.breaker_quick_resume_minutes}m")
@@ -162,8 +165,8 @@ def breaker_resume(data_dir, config_path, trip, now=None, *, confirm_fixed=False
             # cooldown, send or trip can be recorded in between.
             db.execute("BEGIN IMMEDIATE")
             row, failures = breaker_check(data_dir, config_path, now)
-            if not failures and config.load(config_path).breaker_alert_endpoint \
-                    and not confirm_fixed:
+            cfg = config.load(config_path) if not failures else None
+            if cfg and cfg.breaker_alert_endpoint and not confirm_fixed:
                 failures.append("explicit confirmation required after the loop cause is fixed")
             if failures or row[0] != trip:
                 for failure in failures or ["that is not the current trip id"]:
@@ -171,6 +174,11 @@ def breaker_resume(data_dir, config_path, trip, now=None, *, confirm_fixed=False
                 return False
             db.execute("UPDATE v2_trip SET resumed_at=? WHERE trip=?", (now, trip))
             db.execute("DELETE FROM v2_traffic")
+            if cfg.breaker_resume_updates and not cfg.dry_run:
+                db.execute("UPDATE v2_resume_notice SET delivery='blocked', token=NULL WHERE "
+                           "delivery IN ('awaiting_start','start_claimed','waiting')")
+                db.execute("INSERT INTO v2_resume_notice (trip,kind,delivery) "
+                           "VALUES (?,'manual','awaiting_start')", (trip,))
             db.execute("COMMIT")
         finally:
             db.close()          # rolls back anything not committed
@@ -231,28 +239,93 @@ def show_ack_notice(data_dir, trip):
         print("acknowledgement notice: status unavailable")
 
 
+NOTICE_STATUS = {
+    "accepted": "accepted by GOWA (handset delivery unverified)",
+    "waiting": "waiting for an ordinary slot, for up to about a minute; check status",
+    "blocked": "not sent; safety, freshness, link or slot check did not pass",
+    "not_sent": "not sent; provider refused or was unreachable",
+    "uncertain": "delivery unknown; not retried",
+    "sending": "in progress; not retried",
+    "start_claimed": "start handoff not confirmed; check status; not retried",
+}
+
+
+def _open_rw(data_dir):
+    return sqlite3.connect(f"{(data_dir / 'state.db').resolve().as_uri()}?mode=rw", uri=True)
+
+
+def _resume_table_exists(db):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE name='v2_resume_notice'").fetchone()
+
+
+def stop_forwarding(stop_file):
+    with stop_guard(stop_file):
+        stop_file.write_bytes(b"")  # hard STOP, never a breaker notification permit
+        if (stop_file.parent / "state.db").exists():
+            try:
+                with closing(_open_rw(stop_file.parent)) as db, db:
+                    if _resume_table_exists(db):
+                        db.execute("UPDATE v2_resume_notice SET delivery='blocked', token=NULL "
+                                   "WHERE delivery IN ('awaiting_start','start_claimed','waiting')")
+            except sqlite3.Error:
+                print("STOP set; resume notice status unavailable.")
+
+
+def start_forwarding(stop_file, now=None):
+    """Unlink STOP as before, claiming only a manual trip staged by breaker-resume."""
+    now = time.time() if now is None else now
+    with stop_guard(stop_file):
+        if hold_ends(stop_file.parent) > now:
+            sys.exit("refused: a transition hold is active; STOP left as it was. "
+                     "Check status and run start after the hold ends.")
+        if not (stop_file.parent / "state.db").exists():
+            stop_file.unlink(missing_ok=True)
+            return None
+        try:
+            with closing(_open_rw(stop_file.parent)) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                if active_trip(db):
+                    sys.exit("refused: breaker is still latched; STOP unchanged")
+                token = None
+                if _resume_table_exists(db):
+                    if stop_file.exists():
+                        token = secrets.token_hex(24)
+                        claimed = db.execute("UPDATE v2_resume_notice SET delivery='start_claimed', "
+                                             "token=?, started_at=? WHERE delivery='awaiting_start' "
+                                             "AND trip=(SELECT trip FROM v2_trip ORDER BY rowid DESC LIMIT 1)",
+                                             (token, now)).rowcount
+                        if not claimed:
+                            token = None
+                    db.execute("UPDATE v2_resume_notice SET delivery='blocked', token=NULL "
+                               "WHERE delivery='awaiting_start'")
+                stop_file.unlink(missing_ok=True)
+                return token
+        except (sqlite3.Error, OSError):
+            # If the unlink succeeded but commit failed, the handoff never dispatches.
+            sys.exit("start could not confirm state; check status before relying on forwarding")
+
+
+def request_resume_notice(token, url="http://127.0.0.1:8080/resume-notice"):
+    """Single local request after start. A failed response is not proof of no send."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url, data=token.encode("ascii"), method="POST")
+    try:
+        with opener.open(req, timeout=20) as response:
+            result = response.read(48).decode("ascii")
+            return result if result in NOTICE_STATUS else "uncertain"
+    except (OSError, UnicodeError):
+        return "uncertain"
+
 def main():
     command = sys.argv[1] if len(sys.argv) >= 2 else ""
     stop_file = Path(os.environ.get("RELAY_DATA", "/data")) / "STOP"
-    if command in ("stop", "start"):
-        with stop_guard(stop_file):
-            if command == "stop":
-                stop_file.write_bytes(b"")    # hard STOP, never a breaker notification permit
-            else:
-                if hold_ends(stop_file.parent) > time.time():
-                    sys.exit("refused: a transition hold is active; STOP left as it was. "
-                             "Check status and run start after the hold ends.")
-                if (stop_file.parent / "state.db").exists():
-                    try:
-                        db = _database(stop_file.parent)
-                        try:
-                            if active_trip(db):
-                                sys.exit("refused: breaker is still latched; STOP unchanged")
-                        finally:
-                            db.close()
-                    except sqlite3.Error:
-                        sys.exit("refused: state could not be checked; STOP unchanged")
-                stop_file.unlink(missing_ok=True)
+    if command == "stop":
+        stop_forwarding(stop_file)
+    elif command == "start":
+        token = start_forwarding(stop_file)
+        if token:
+            result = request_resume_notice(token)
+            print("manual resume notice: " + NOTICE_STATUS[result])
     elif command == "check-config":
         check_config(sys.argv[2] if len(sys.argv) > 2
                      else os.environ.get("RELAY_CONFIG", "/config/config.json"))
@@ -353,6 +426,10 @@ def main():
     if command == "status":
         try:
             with closing(_database(stop_file.parent)) as db:
+                notice = same_chat.resume_notice_status(db)
+                if notice:
+                    kind, delivery = notice
+                    print(f"{kind} resume notice: " + NOTICE_STATUS.get(delivery, "unknown"))
                 watch = quick_state(db)
                 if watch and watch[1] >= time.time():
                     print(f"quick resume used: repeat-trip watch has {int(watch[1] - time.time()) + 1}s left")
