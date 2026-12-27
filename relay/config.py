@@ -48,6 +48,9 @@ class Config:
     max_media_bytes: int = 15_000_000
     media_download_timeout_seconds: int = 30
     id_map_ttl_seconds: int = 86_400
+    breaker_forwards: int = None          # None: sustained-traffic breaker off
+    breaker_window_minutes: int = None
+    breaker_operator: str = None          # who may acknowledge an alert
     routes: dict = field(default_factory=dict)      # (device_id, chat) -> (pair, src, dst)
     accounts: dict = field(default_factory=dict)    # device_id -> account JID
 
@@ -138,7 +141,7 @@ def parse(data):
     if not isinstance(data, dict):
         raise ValueError("config must be a JSON object")
     options = set(BOOLS) | set(INTS) | {"rate_limit_mode"}
-    unknown = set(data) - options - set(LEGACY_KEYS) - {"accounts", "pairs"}
+    unknown = set(data) - options - set(LEGACY_KEYS) - {"accounts", "pairs", "breaker"}
     if unknown:
         raise ValueError(f"unknown config keys: {sorted(unknown)}")
     multi = "pairs" in data or "accounts" in data
@@ -149,7 +152,21 @@ def parse(data):
     for pair in pairs:
         routes[(pair.a.device_id, pair.a.chat)] = (pair, pair.a, pair.b)
         routes[(pair.b.device_id, pair.b.chat)] = (pair, pair.b, pair.a)
-    cfg = Config(pairs=pairs, legacy=not multi, routes=routes, accounts=accounts,
+    breaker = {}
+    if "breaker" in data:
+        raw = data["breaker"]
+        _keys(raw, {"forwards", "window_minutes"}, {"operator"}, "breaker")
+        for key, ceiling in (("forwards", 100_000), ("window_minutes", 1440)):
+            if type(raw[key]) is not int or not 1 <= raw[key] <= ceiling:
+                raise ValueError(f"breaker {key} must be a whole number from 1 to {ceiling}")
+        operator = raw.get("operator")
+        if "operator" in raw and (not isinstance(operator, str)
+                                  or not 0 < len(operator) <= 128 or "<" in operator):
+            raise ValueError("breaker operator must be a filled-in identifier")
+        breaker = {"breaker_forwards": raw["forwards"],
+                   "breaker_window_minutes": raw["window_minutes"],
+                   "breaker_operator": operator}
+    cfg = Config(pairs=pairs, legacy=not multi, routes=routes, accounts=accounts, **breaker,
                  **{k: v for k, v in data.items() if k in options})
     for key in BOOLS:
         if type(getattr(cfg, key)) is not bool:

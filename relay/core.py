@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import media
+from .breaker import Breaker
 
 log = logging.getLogger("relay")
 
@@ -124,7 +125,7 @@ def settled_at(db, max_age):
 
 class Relay:
     def __init__(self, cfg, data_dir, hash_key, send, clock=time.time, gowa=None,
-                 sleep=time.sleep):
+                 sleep=time.sleep, notifier=None, ack_secret=None):
         """send(jid, text, key) is used for text when no Gowa client is given."""
         self.cfg, self.send, self.clock, self.sleep = cfg, send, clock, sleep
         self.gowa = gowa
@@ -166,6 +167,9 @@ class Relay:
         self.paused = set()         # pairs whose local pause has been logged
         self.hold_until = self._guard_transition()
         self._backfill_quota()
+        self.breaker = Breaker(cfg, self.db, self.lock, clock, self._hash, self.stop_file,
+                               notifier, ack_secret, hash_key)
+        self.breaker.deliver()      # only an alert that was never attempted
 
     # -- helpers ---------------------------------------------------------
     def _hash(self, *parts):
@@ -348,7 +352,7 @@ class Relay:
     def _call(self, fn, jid):
         """Run one GOWA request with bounded backoff for requests that never arrived."""
         for attempt in range(ATTEMPTS):
-            if self.stop_file.exists():
+            if self.stop_file.exists() or self.breaker.latched():
                 raise Halted
             if self._cooling(jid):
                 raise Throttled
@@ -408,10 +412,13 @@ class Relay:
         accepted = self._accept(event)
         if isinstance(accepted, str):
             return accepted
-        if name == "message.reaction":
-            with self.reaction_lock:
-                return self._reaction(*accepted)
-        return self._message(*accepted)
+        try:
+            if name == "message.reaction":
+                with self.reaction_lock:
+                    return self._reaction(*accepted)
+            return self._message(*accepted)
+        finally:
+            self.breaker.deliver()
 
     def _classify(self, p):
         """Returns (kind, text_or_caption) or (None, reason)."""
@@ -472,6 +479,7 @@ class Relay:
             stored = "dry_run" if status == "pending" and self.cfg.dry_run else status
             if status == "pending":
                 self._reserve(key, pair, dst.account_jid, now)
+                self.breaker.reserve(key, pair)
             with self.db:
                 self.db.execute("INSERT INTO v2_seen VALUES (?,?,?,?,?,?,?)",
                                 (key, now, self._hash(pair.id), src_end, dst_end, digest, stored))
@@ -614,6 +622,7 @@ class Relay:
             status = self._reaction_gate(pair, dst, now)
             if status == "pending":
                 self._reserve(key, pair, dst.account_jid, now)
+                self.breaker.reserve(key, pair)
                 if self.cfg.dry_run:
                     status = "dry_run"
             with self.db:
@@ -642,11 +651,16 @@ class Relay:
         with self.lock, self.db:
             self.db.execute("UPDATE v2_reaction SET status=? WHERE key=?", (status, key))
             self._settle(key, status)
+            self.breaker.settle(key, status)
+        self.breaker.check()
         return outcome or status
 
     def _gate(self, pair, src_end, dst, digest, length, now, old):
         if self._held():
             return "transition_hold"
+        if self.breaker.latched():
+            log.info("breaker paused: not forwarded")
+            return "breaker_paused"
         if self.stop_file.exists():
             log.info("STOP active: not forwarded")
             return "stopped"
@@ -669,6 +683,8 @@ class Relay:
             log.info("provider pause: account=#%d pause_ends=%s; not queued",
                      self._account_no(dst.account_jid), _utc(self._cooling(dst.account_jid)))
             return "provider_paused"
+        if self.breaker.full(pair):
+            return "breaker_paused"
         if self.cfg.rate_limit_mode == "per_minute":
             return "rate_paused" if self._minute_pause(pair, dst.account_jid, now) else "pending"
         # hourly mode: global limits with a latched breaker.
@@ -687,11 +703,15 @@ class Relay:
     def _reaction_gate(self, pair, dst, now):
         if self._held():
             return "transition_hold"
+        if self.breaker.latched():
+            return "breaker_paused"
         if self.stop_file.exists():
             log.info("STOP active: not forwarded")
             return "stopped"
         if not self.cfg.dry_run and self._cooling(dst.account_jid):
             return "provider_paused"
+        if self.breaker.full(pair):
+            return "breaker_paused"
         if self.cfg.rate_limit_mode == "per_minute":
             return "rate_paused" if self._minute_pause(pair, dst.account_jid, now) else "pending"
         for window, limit in ((60, self.cfg.max_per_minute), (3600, self.cfg.max_per_hour)):
@@ -707,6 +727,8 @@ class Relay:
         with self.lock, self.db:
             self.db.execute("UPDATE v2_seen SET status=? WHERE msg=?", (status, key))
             self._settle(key, status)
+            self.breaker.settle(key, status)
+        self.breaker.check()
         return status
 
     def ready(self):

@@ -1,5 +1,6 @@
 """Operator commands: stop | start | status | check-config [path] | ready |
-prepare-rollback | chats [device_id] | check-update | update"""
+prepare-rollback | breaker-check |
+breaker-resume <trip> | chats [device_id] | check-update | update"""
 import os
 import sqlite3
 import sys
@@ -9,6 +10,7 @@ import urllib.request
 from pathlib import Path
 
 from . import config
+from .breaker import active_trip, describe
 from .core import settled_at
 from .gowa import Gowa
 
@@ -22,6 +24,9 @@ def check_config(path):
     except (OSError, ValueError, TypeError) as exc:
         detail = exc.strerror if isinstance(exc, OSError) else str(exc)
         sys.exit(f"config INVALID: {detail}")
+    print("breaker=off" if cfg.breaker_forwards is None else
+          f"breaker={cfg.breaker_forwards} forwards in {cfg.breaker_window_minutes}m, "
+          f"operator {'set' if cfg.breaker_operator else 'not set'}")
     print(f"config OK: pairs={len(cfg.pairs)} accounts={len(cfg.accounts)} "
           f"rate_mode={cfg.rate_limit_mode} per_minute={cfg.max_per_minute} "
           + (f"account_per_minute={cfg.account_max_per_minute} "
@@ -67,11 +72,75 @@ def prepare_rollback(data_dir, config_path, now=None):
     except (OSError, ValueError, TypeError, sqlite3.Error):
         print("NOT SAFE: config or state could not be read. STOP is set.")
         return False
+    try:
+        db = _database(data_dir)
+        try:
+            latched = active_trip(db)
+        finally:
+            db.close()
+    except sqlite3.Error:
+        latched = True
+    if latched:
+        print("NOT SAFE: the traffic breaker is tripped and older versions ignore it. "
+              "Run breaker-check and breaker-resume first. STOP is set.")
+        return False
     if until > now:
         print(f"NOT SAFE for another {int(until - now) + 1}s. STOP is set; keep the relay "
               "stopped and run this again.")
         return False
     print("SAFE to switch versions. STOP is still set.")
+    return True
+
+
+def breaker_check(data_dir, config_path, now=None):
+    """Read-only safety check before a resume. Returns (trip row, list of problems)."""
+    now = time.time() if now is None else now
+    failures = []
+    try:
+        config.load(config_path)
+    except (OSError, ValueError, TypeError):
+        failures.append("config is invalid")
+    try:
+        db = _database(data_dir)
+        try:
+            if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                failures.append("state database is damaged")
+            row = active_trip(db)
+            hold = db.execute("SELECT value FROM v2_meta WHERE name='hold_until'").fetchone()
+            if hold and float(hold[0]) > now:
+                failures.append("a transition hold is active")
+            if any(db.execute(f"SELECT 1 FROM {table} WHERE status='pending'").fetchone()
+                   for table in ("v2_seen", "v2_reaction")):
+                failures.append("a send is unfinished; wait, or restart the relay")
+        finally:
+            db.close()
+    except (sqlite3.Error, ValueError):
+        return None, failures + ["state could not be read"]
+    if row is None:
+        failures.append("the breaker is not tripped")
+    if not (data_dir / "STOP").exists():
+        failures.append("STOP is not set; run stop first")
+    return row, failures
+
+
+def breaker_resume(data_dir, config_path, trip, now=None):
+    """Clear one named trip and its traffic counts. STOP and all other state stay."""
+    now = time.time() if now is None else now
+    row, failures = breaker_check(data_dir, config_path, now)
+    if failures or row[0] != trip:
+        for failure in failures or ["that is not the current trip id"]:
+            print(f"refused: {failure}")
+        return False
+    db = sqlite3.connect(data_dir / "state.db")
+    try:
+        with db:
+            if not db.execute("UPDATE v2_trip SET resumed_at=? WHERE trip=? AND "
+                              "resumed_at IS NULL", (now, trip)).rowcount:
+                return False
+            db.execute("DELETE FROM v2_traffic")
+    finally:
+        db.close()
+    print("breaker cleared. STOP is still set: run start when you are ready.")
     return True
 
 
@@ -107,6 +176,20 @@ def main():
     elif command == "prepare-rollback":
         path = os.environ.get("RELAY_CONFIG", "/config/config.json")
         sys.exit(0 if prepare_rollback(stop_file.parent, path) else 1)
+    elif command in ("breaker-check", "breaker-resume"):
+        path = os.environ.get("RELAY_CONFIG", "/config/config.json")
+        if command == "breaker-resume":
+            if len(sys.argv) != 3:
+                sys.exit("usage: breaker-resume <trip id from breaker-check>")
+            sys.exit(0 if breaker_resume(stop_file.parent, path, sys.argv[2]) else 1)
+        row, failures = breaker_check(stop_file.parent, path)
+        if row:
+            print(describe(row))
+        for failure in failures:
+            print(f"FAIL: {failure}")
+        if not failures:
+            print(f"PASS. Fix the cause of the loop, then run: breaker-resume {row[0]}")
+        sys.exit(1 if failures else 0)
     elif command == "ready":
         ok = ready(stop_file.parent)
         print("ready" if ok else "NOT ready")
@@ -168,6 +251,18 @@ def main():
             pass
         if hold > time.time():
             print(f"transition hold: nothing forwards for another {int(hold - time.time()) + 1}s")
+    if command in ("status", "start"):
+        try:
+            db = _database(stop_file.parent)
+            try:
+                row = active_trip(db)
+            finally:
+                db.close()
+        except sqlite3.Error:
+            row = None
+        if row:
+            print(describe(row))
+            print("nothing forwards until breaker-resume, then start")
     if command == "status":
         totals = problems(stop_file.parent)
         if totals is not None:

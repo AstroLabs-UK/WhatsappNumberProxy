@@ -88,7 +88,27 @@ The pinned GOWA passes exactly the one message ID to WhatsApp, on the account an
 
 ## Testing
 
-    python -m unittest tests.test_relay tests.test_features tests.test_limits tests.test_transitions
+    python -m unittest tests.test_relay tests.test_features tests.test_limits tests.test_transitions tests.test_breaker
+
+## Sustained-traffic breaker (off unless configured)
+
+A loop whose text keeps changing passes dedupe and echo checks, and a per-minute cap only slows it. The breaker pauses the **whole relay** once any one pair reaches N forwards (messages and reactions, both directions) in a rolling W minutes. Both values are yours to choose; there is no default:
+
+    "breaker": {"forwards": <N>, "window_minutes": <W>}
+
+The Nth forward is delivered; nothing after it is. Dry runs are not counted. A trip is saved to disk, sets STOP and survives restarts. Messages arriving while paused are dropped, never queued or replayed.
+
+**Alert.** One per trip. No notifier or thumbs-up adapter is included, so status shows `NOT SENT (no notifier configured)`; watch `ctl status` or the log.
+
+**Resume**, after fixing the cause:
+
+    docker compose exec relay python -m relay.ctl breaker-check
+    docker compose exec relay python -m relay.ctl breaker-resume <trip id>
+    docker compose exec relay python -m relay.ctl start
+
+`breaker-resume` clears only the latch and the breaker's counts. STOP, quotas, dedupe and cooldowns stay. `start` alone never resumes a tripped relay.
+
+**Rollback.** Older versions reject the `breaker` key, so remove it (or restore the old `config.json`). They ignore the latch and only honour STOP. Resume the breaker before `prepare-rollback`, which refuses while it is tripped.
 
 ## Safe state transitions
 

@@ -1,26 +1,33 @@
-# Test report
+# Sustained-traffic breaker: report
 
-Command: `python3 -m unittest tests.test_relay tests.test_features tests.test_limits tests.test_transitions`
-Result: **86 tests, all passed, on Python 3.12.3.**
+## What was run
+Python **3.12.3**: `python3 -m unittest tests.test_relay tests.test_features tests.test_limits tests.test_transitions tests.test_breaker`: **107 tests passed** (86 existing, unchanged, and 21 new). Also a one-off check that the previous ZIP's code rejects the `breaker` key and stays stopped with STOP set.
 
-**Gap: Python 3.13 was not available, so nothing has been run on it.** To run:
+**Python 3.13 was not available and nothing was run on it.** To run:
 
-    docker run --rm --network none -e PYTHONDONTWRITEBYTECODE=1 -v "$PWD":/src:ro -w /src python:3.13-slim python -m unittest tests.test_relay tests.test_features tests.test_limits tests.test_transitions
+    docker run --rm --network none -e PYTHONDONTWRITEBYTECODE=1 -v "$PWD":/src:ro -w /src python:3.13-slim python -m unittest tests.test_relay tests.test_features tests.test_limits tests.test_transitions tests.test_breaker
 
-## State transitions (15 new tests)
-- Restarts: each new text sends once in both directions; redelivery, stopped, uncertain and expired messages do not replay.
-- Upgrade: original-release dedupe, echo, repeat and hourly/minute quota are honoured, including window rollover; earlier-patch sends fill the per-minute ledger.
-- Fail closed: changed secret, changed or removed pair, format conversion, newer schema, long provider pause.
-- Rollback readiness: waits for the quota window, dedupe freshness and provider pause; unreadable state is unsafe; STOP stays set.
+Synthetic data and fake transports only. No Docker build, deployment, real messages or alerts.
 
-A separate one-off check (not in the ZIP) ran the real code of the original release and both earlier patches against one data directory with the new version: upgrade, restart, rollback, re-upgrade. Each passed: 8 eligible texts, 8 sends, no replays.
+## Choices to check
+- A trip on one pair pauses the whole relay.
+- The Nth forward is delivered, then the pause starts. It may not get a read receipt.
+- Sent and uncertain forwards count; refused, failed and dry-run ones do not.
+- Resume takes `breaker-resume <trip id>` and then `start`.
+- Thumbs-up includes skin-tone variants.
 
-## Fixed in this pass
-The previous build ignored the original release's recent quota, echo and repeat history after an upgrade. No default or maximum live cap changed; provider pauses, backoff and STOP are unchanged.
+## False pauses
+A busy human chat, a burst of reactions or a large photo album can reach N. Every pair then stops, and messages sent meanwhile are lost.
 
-## Limits of what was shown
-- Messages arriving during STOP, a transition hold or a pause are dropped by design. Messages arriving while the relay is down depend on GOWA redelivery, which was not tested.
-- Rollback safety relies on running `prepare-rollback` and waiting for `SAFE`; old code cannot enforce it.
-- The first upgrade cannot detect a changed secret or chat ID. Restored old `data/` cannot be detected.
-- State is timed by the system clock; a large clock jump affects expiry.
-- No Docker build, ZimaOS run, live GOWA or WhatsApp traffic. The earlier phone checks are still open.
+## Loops it will not catch
+- Fewer than N forwards in every W-minute window: the loop runs indefinitely.
+- N set higher than your other limits allow in W minutes: the breaker never trips. With a per-minute cap C, about C × W forwards is the most one pair can reach, so choose N no higher than that.
+- It limits damage rather than detecting loops: up to N forwards go out first, and again after each resume if the cause remains.
+
+## Still needed for real use
+**Notifier** (none included; status says so): implement `Notifier.send` over a channel independent of the relay, GOWA and both accounts; enforce a time limit; no internal retries; raise `NotDelivered` only when certain; return a stable message reference; pass it to `Relay` in `server.py`. A slow call holds one webhook request.
+
+**Thumbs-up adapter** (no HTTP route or Compose wiring included): verify the channel's own events, translate to the JSON fields `type, action, emoji, message_ref, from`, sign with a new secret using `ack_signature`, and call `breaker.acknowledge`. It also needs that secret passed as `ack_secret`, and `breaker.operator` in config. An uncertain delivery has no reference, so it cannot be acknowledged.
+
+## Rollback
+Older code rejects the `breaker` config key: remove it or restore the old `config.json`. Older code ignores the latch but honours STOP, so do not run `start` there while the cause remains. Preferably run `breaker-check`, `breaker-resume`, then `prepare-rollback` and wait for `SAFE` (it refuses while tripped). Keep `data/`.
