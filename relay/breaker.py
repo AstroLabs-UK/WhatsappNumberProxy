@@ -1,8 +1,8 @@
 """Sustained-traffic stop: a latched pause and one alert per trip.
 
-It only ever adds a reason not to forward. It never touches the other quota,
-dedupe, echo, hold or cooldown state, and nothing here resumes by itself.
+This module latches trips. The same-chat handler owns any opt-in quick resume.
 """
+import fcntl
 import hashlib
 import hmac
 import json
@@ -11,6 +11,7 @@ import os
 import re
 import secrets
 import tempfile
+from contextlib import contextmanager
 
 log = logging.getLogger("relay")
 
@@ -46,6 +47,25 @@ def create_tables(db):
                "pair TEXT, done INTEGER)")
     db.execute("CREATE TABLE IF NOT EXISTS v2_trip (trip TEXT PRIMARY KEY, at REAL, "
                "pair INTEGER, resumed_at REAL, delivery TEXT, ref TEXT, acked_at REAL)")
+    db.execute("CREATE TABLE IF NOT EXISTS v2_quick_resume (id INTEGER PRIMARY KEY CHECK(id=1), "
+               "at REAL NOT NULL, watch_until REAL NOT NULL)")
+    db.execute("CREATE TABLE IF NOT EXISTS v2_repeat_trip (trip TEXT PRIMARY KEY)")
+
+
+@contextmanager
+def stop_guard(stop_file):
+    """Serialize supported operator STOP changes with quick resume, across processes."""
+    with (stop_file.parent / ".stop.lock").open("a+b") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        yield
+
+
+def quick_state(db):
+    return db.execute("SELECT at, watch_until FROM v2_quick_resume WHERE id=1").fetchone()
+
+
+def is_repeat(db, trip):
+    return db.execute("SELECT 1 FROM v2_repeat_trip WHERE trip=?", (trip,)).fetchone() is not None
 
 
 def active_trip(db):
@@ -161,9 +181,13 @@ class Breaker:
                         pass
             else:
                 self.stop_file.touch(mode=0o600)
+            now = self.clock()
             with self.db:
                 self.db.execute("INSERT INTO v2_trip VALUES (?,?,?,NULL,'pending',NULL,NULL)",
-                                (trip, self.clock(), pair_number))
+                                (trip, now, pair_number))
+                watch = quick_state(self.db) if self.cfg.breaker_quick_resume_minutes else None
+                if watch and now <= watch[1]:
+                    self.db.execute("INSERT INTO v2_repeat_trip VALUES (?)", (trip,))
         log.error("sustained-traffic breaker tripped: pair=#%d; paused until "
                   "breaker-resume and start", pair_number)
 

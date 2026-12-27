@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import media, same_chat
-from .breaker import Breaker
+from .breaker import Breaker, quick_state
 
 log = logging.getLogger("relay")
 
@@ -178,6 +178,7 @@ class Relay:
 
     def _deliver_alert(self):
         if self.cfg.breaker_alert_endpoint is not None:
+            same_chat.deliver_repeat(self)
             same_chat.deliver(self)
         else:
             self.breaker.deliver()
@@ -495,7 +496,8 @@ class Relay:
                 return "echo"       # our own forward coming back
             # The original release hashed the bare text and chat.
             old = (self._hash(content if kind == "text" else ""), self._hash(src.chat))
-            status = self._gate(pair, src_end, dst, digest, length, now, old)
+            status = ("pre_resume" if self._pre_resume(sent_at)
+                      else self._gate(pair, src_end, dst, digest, length, now, old))
             stored = "dry_run" if status == "pending" and self.cfg.dry_run else status
             if status == "pending":
                 self._reserve(key, pair, dst.account_jid, now)
@@ -639,7 +641,8 @@ class Relay:
                 (target_key,)).fetchone()[0]
             if latest is not None and sent_at < latest:
                 return "stale_reaction"     # a late redelivery must not undo a newer one
-            status = self._reaction_gate(pair, dst, now)
+            status = ("pre_resume" if self._pre_resume(sent_at)
+                      else self._reaction_gate(pair, dst, now))
             if status == "pending":
                 self._reserve(key, pair, dst.account_jid, now)
                 self.breaker.reserve(key, pair)
@@ -674,6 +677,12 @@ class Relay:
             self.breaker.settle(key, status)
         self.breaker.check()
         return outcome or status
+
+    def _pre_resume(self, sent_at):
+        # WhatsApp timestamps have second precision. Discard the whole resume
+        # second rather than letting a delayed webhook from the pause through.
+        state = quick_state(self.db)
+        return state and int(sent_at) <= int(state[0])
 
     def _gate(self, pair, src_end, dst, digest, length, now, old):
         if self._held():

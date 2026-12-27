@@ -11,7 +11,7 @@ from contextlib import closing
 from pathlib import Path
 
 from . import config, same_chat
-from .breaker import active_trip, describe
+from .breaker import active_trip, describe, is_repeat, quick_state, stop_guard
 from .core import settled_at
 from .gowa import Gowa
 
@@ -38,7 +38,10 @@ def check_config(path):
     if cfg.breaker_alert_endpoint:
         print("same-chat alert configured, with 1 extra send a minute for the alert only; "
               "handset delivery is not guaranteed")
-    if cfg.breaker_ack_endpoint:
+    if cfg.breaker_quick_resume_minutes:
+        print(f"quick resume on: one thumbs-up resume, then repeat trips held for review "
+              f"for {cfg.breaker_quick_resume_minutes}m")
+    elif cfg.breaker_ack_endpoint:
         print("acknowledgement notice configured, with a separate extra send a minute; "
               "the reaction never resumes forwarding")
     if cfg.forward_reactions:
@@ -68,7 +71,9 @@ def ready(data_dir, url="http://127.0.0.1:8080/ready"):
 def prepare_rollback(data_dir, config_path, now=None):
     """Engage STOP and report whether an older version could safely take over.
     Older versions cannot read all newer state, so it must have expired first."""
-    (data_dir / "STOP").touch(mode=0o600)
+    stop_file = data_dir / "STOP"
+    with stop_guard(stop_file):
+        stop_file.write_bytes(b"")
     now = time.time() if now is None else now
     try:
         max_age = config.load(config_path).max_message_age_seconds
@@ -204,8 +209,12 @@ def show_ack_notice(data_dir, trip):
     try:
         with closing(_database(data_dir)) as db:
             state = same_chat.ack_notice_status(db, trip)
+            repeat = (db.execute("SELECT 1 FROM sqlite_master WHERE name='v2_repeat_trip'").fetchone()
+                      and is_repeat(db, trip))
+            if repeat:
+                print("repeat trip: thumbs-up cannot resume; manual review required")
             if state:
-                print("acknowledgement notice: " + {
+                print(("repeat-trip review notice: " if repeat else "acknowledgement notice: ") + {
                     "accepted": "accepted by GOWA (recipient delivery unverified)",
                     "blocked": "not sent (guard or transport unavailable)",
                     "not_sent": "not sent (provider refused or unreachable)",
@@ -218,24 +227,25 @@ def show_ack_notice(data_dir, trip):
 def main():
     command = sys.argv[1] if len(sys.argv) >= 2 else ""
     stop_file = Path(os.environ.get("RELAY_DATA", "/data")) / "STOP"
-    if command == "stop":
-        stop_file.write_bytes(b"")          # hard STOP, never a breaker notification permit
-    elif command == "start":
-        # Removing STOP during a hold would let forwarding begin by itself when it ends.
-        if hold_ends(stop_file.parent) > time.time():
-            sys.exit("refused: a transition hold is active; STOP left as it was. "
-                     "Check status and run start after the hold ends.")
-        if (stop_file.parent / "state.db").exists():
-            try:
-                db = _database(stop_file.parent)
-                try:
-                    if active_trip(db):
-                        sys.exit("refused: breaker is still latched; STOP unchanged")
-                finally:
-                    db.close()
-            except sqlite3.Error:
-                sys.exit("refused: state could not be checked; STOP unchanged")
-        stop_file.unlink(missing_ok=True)
+    if command in ("stop", "start"):
+        with stop_guard(stop_file):
+            if command == "stop":
+                stop_file.write_bytes(b"")    # hard STOP, never a breaker notification permit
+            else:
+                if hold_ends(stop_file.parent) > time.time():
+                    sys.exit("refused: a transition hold is active; STOP left as it was. "
+                             "Check status and run start after the hold ends.")
+                if (stop_file.parent / "state.db").exists():
+                    try:
+                        db = _database(stop_file.parent)
+                        try:
+                            if active_trip(db):
+                                sys.exit("refused: breaker is still latched; STOP unchanged")
+                        finally:
+                            db.close()
+                    except sqlite3.Error:
+                        sys.exit("refused: state could not be checked; STOP unchanged")
+                stop_file.unlink(missing_ok=True)
     elif command == "check-config":
         check_config(sys.argv[2] if len(sys.argv) > 2
                      else os.environ.get("RELAY_CONFIG", "/config/config.json"))
@@ -334,6 +344,13 @@ def main():
             show_ack_notice(stop_file.parent, row[0])
             print("nothing forwards until breaker-resume, then start")
     if command == "status":
+        try:
+            with closing(_database(stop_file.parent)) as db:
+                watch = quick_state(db)
+                if watch and watch[1] >= time.time():
+                    print(f"quick resume used: repeat-trip watch has {int(watch[1] - time.time()) + 1}s left")
+        except sqlite3.Error:
+            pass   # pre-quick-resume database, or the existing state check reports the problem
         totals = problems(stop_file.parent)
         if totals is not None:
             print(f"uncertain={totals['uncertain']} failed={totals['failed']} (not replayed)")

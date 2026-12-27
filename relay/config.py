@@ -53,6 +53,7 @@ class Config:
     breaker_operator: str = None          # who may acknowledge an alert
     breaker_alert_endpoint: Endpoint = None  # explicit existing one-to-one endpoint
     breaker_ack_endpoint: Endpoint = None    # explicit counterpart of the alert endpoint
+    breaker_quick_resume_minutes: int = None  # opt-in repeat-trip watch
     routes: dict = field(default_factory=dict)      # (device_id, chat) -> (pair, src, dst)
     accounts: dict = field(default_factory=dict)    # device_id -> account JID
 
@@ -157,7 +158,7 @@ def parse(data):
     breaker = {}
     if "breaker" in data:
         raw = data["breaker"]
-        _keys(raw, {"forwards", "window_minutes"}, {"operator", "same_chat_alert", "ack_notice_to"},
+        _keys(raw, {"forwards", "window_minutes"}, {"operator", "same_chat_alert", "ack_notice_to", "quick_resume_minutes"},
               "breaker")
         for key, ceiling in (("forwards", 100_000), ("window_minutes", 1440)):
             if type(raw[key]) is not int or not 1 <= raw[key] <= ceiling:
@@ -193,6 +194,13 @@ def parse(data):
             if not multi and (route[1] != pairs[0].a or counterpart != pairs[0].b):
                 raise ValueError("ack_notice_to needs the legacy personal-to-Instinct route")
             breaker["breaker_ack_endpoint"] = counterpart
+        if "quick_resume_minutes" in raw:
+            window = raw["quick_resume_minutes"]
+            if type(window) is not int or not 1 <= window <= 60:
+                raise ValueError("quick_resume_minutes must be a whole number from 1 to 60")
+            if "ack_notice_to" not in raw:
+                raise ValueError("quick_resume_minutes requires same_chat_alert and ack_notice_to")
+            breaker["breaker_quick_resume_minutes"] = window
     cfg = Config(pairs=pairs, legacy=not multi, routes=routes, accounts=accounts, **breaker,
                  **{k: v for k, v in data.items() if k in options})
     for key in BOOLS:

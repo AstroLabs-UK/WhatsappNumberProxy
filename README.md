@@ -112,7 +112,8 @@ On a fresh local breaker trip the relay may send one fixed notice with no chat
 content through the existing GOWA link. The notice has its own slot: one send
 a minute on top of the pair and account limits, usable by nothing else, and it
 takes no ordinary slot. With limits of 10 that is at most 11 a minute. Each
-trip gets one attempt. A second trip within a minute of an alert stays silent.
+trip gets one attempt. A second user-facing alert within a minute is suppressed;
+with quick resume enabled, the repeat-trip review notice uses its own slot.
 If the session is not connected and logged in to the expected account, or a
 provider cooldown, transition hold or hard STOP is active, the alert is skipped
 and the relay stays paused. It does not retry, send after restart, or contact
@@ -122,8 +123,8 @@ sending path itself is down; check status separately. The breaker can only trip
 if N is no more than the sends the limits allow in W minutes (10 × W).
 
 A thumbs-up on that alert from the exact bound chat, account and device records
-acknowledgement once. By default it sends nothing to the counterpart. It never
-restarts the relay or resends a message.
+acknowledgement once. By default it sends nothing to the counterpart and does not
+resume the relay. Messages dropped during a pause are never resent.
 
 **Optional acknowledgement notice (off unless opted in).** To have the relay
 send one fixed review notice to the assistant while the breaker is paused,
@@ -175,9 +176,47 @@ considering recovery. If it isn't clearly safe, leave it paused.
     docker compose exec relay python -m relay.ctl breaker-resume <trip id>
     docker compose exec relay python -m relay.ctl start
 
-For an enabled same-chat alert, use `breaker-resume <trip id> --confirm-fixed` only after checking the cause and getting the operator's separate go-ahead. The relay never treats a thumbs-up or review notice as a command to start.
+For an enabled same-chat alert, use `breaker-resume <trip id> --confirm-fixed` only after checking the cause and getting the operator's separate go-ahead. A review notice never starts the relay. A thumbs-up can only resume it in the opt-in
+mode described below.
 
 `breaker-resume` clears only the latch and the breaker's counts. STOP, quotas, dedupe and cooldowns stay. `start` alone never resumes a tripped relay.
+
+**Optional quick resume (off unless opted in).** Add `"quick_resume_minutes": 10`
+inside the existing `breaker` object. The value must be a whole number from 1 to
+60; `same_chat_alert` and `ack_notice_to` must already name the verified operator
+and assistant chats. Keep the existing signed reaction webhook subscription and
+the 40-in-5 and 10-per-minute settings. Run `check-config` before enabling.
+
+An authorized thumbs-up on the exact current, accepted pause alert can clear the
+breaker in the running process, without restarting the service. Any separate
+STOP, transition hold, provider cooldown, disconnected or unconfirmed linked
+account, pending send or recent uncertain send prevents quick resume. An alert
+created by a previous process cannot quick-resume the relay; ask for a check in
+the app if that happens. If the quick-resume safety checks fail, the existing
+acknowledgement notice may still ask the assistant to check. Use `ctl stop` for
+manual stops so it cannot race the automatic removal of the breaker-owned marker.
+
+Only the traffic breaker counts reset. The ordinary quotas, alert slots,
+dedupe and mappings remain. A full ordinary minute can still drop traffic until
+slots free. Delayed webhooks from the pause (including the resume second, since
+WhatsApp timestamps have second precision) are not forwarded. Nothing is replayed.
+
+A second breaker trip during the stored watch window, measured from quick
+resume, remains paused even after the watch window expires or the process
+restarts. It independently attempts one fixed review notice to the assistant
+(no reaction needed), using the existing acknowledgement notice slot. It also
+attempts a user-facing repeat alert. Either send can be blocked by a used slot,
+a provider cooldown, a hard STOP, unavailable transport, or a restart during the
+attempt. There are no retries or deferred sends. At 10/min a fresh 40-forward
+trip needs at least 3 minutes, so a one-minute watch would miss it. A failed or
+unconfirmed notification does not clear the second pause. `ctl breaker-check`
+shows whether this is a repeat trip and the review notice result. If no alert or
+follow-up comes through, use the app to request a check.
+
+Remove `quick_resume_minutes` to go back to acknowledgement-only behavior.
+Changing or disabling this setting does not clear a latched trip. Keep `data/`
+and the existing config/route secrets on upgrade. Test both trips under supervision
+before relying on quick resume on a real handset.
 
 **Rollback.** To return to the alert-only release, remove `ack_notice_to` and keep the existing alert configuration; stop and follow the safe rollback procedure below. Older versions without the sustained-traffic breaker reject the `breaker` key, so remove it (or restore the old `config.json`). They ignore the latch and only honour STOP. Resume the breaker before `prepare-rollback`, which refuses while it is tripped.
 

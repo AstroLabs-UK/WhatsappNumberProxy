@@ -1,16 +1,17 @@
 """Optional breaker alert and acknowledgement notice, with separate send slots.
 
 Each type has one extra send a minute on top of the pair and account caps.
-Neither uses an ordinary slot or starts the relay.
+Neither uses an ordinary slot. Quick resume is a separate, opt-in state change.
 
 A manual STOP, used slot, cooldown, unknown link or old trip is a reason
 not to send. No deferred notices, alternate account, retry or replay.
 """
 import logging
 import os
+import sqlite3
 import urllib.error
 
-from .breaker import ALERT_TEXT, THUMBS_UP
+from .breaker import ALERT_TEXT, THUMBS_UP, is_repeat, quick_state, stop_guard
 
 log = logging.getLogger("relay")
 
@@ -19,6 +20,14 @@ REVIEW_ALERT = ("The relay paused after unusually heavy traffic. Thumbs-up this 
                 "or resend anything. If you don't hear back, ask for a check in the app.")
 NOTICE_TEXT = ("[WhatsApp relay] Trip {trip}: thumbs-up recorded on the pause alert. "
                "The relay is still paused. Safety review requested.")
+
+QUICK_ALERT = ("The relay paused after unusually heavy traffic. If that was you, thumbs-up "
+               "this message to resume once if all safety checks pass. If it pauses again soon, "
+               "it will stay paused for review. If it won't resume, ask for a check in the app.")
+REPEAT_ALERT = ("The relay paused again after a quick resume. It will stay paused for review. "
+                "A thumbs-up won't resume it. If you don't hear back, ask for a check in the app.")
+REPEAT_NOTICE = ("[WhatsApp relay] Trip {trip}: relay paused again after a quick resume. "
+                 "The relay is still paused. Safety review requested.")
 
 
 def recover(relay):
@@ -77,6 +86,7 @@ def deliver(relay):
         if not row:
             return
         trip, = row
+        repeat = is_repeat(relay.db, trip)
         key = relay._hash("same-chat-alert-quota", trip)
         now = relay.clock()
         allowed = (relay.gowa is not None and _permit(relay, trip) and not _cooling(relay)
@@ -98,7 +108,12 @@ def deliver(relay):
         permitted = connected and _permit(relay, trip) and not _cooling(relay)
     if permitted:
         try:
-            text = REVIEW_ALERT if relay.cfg.breaker_ack_endpoint else ALERT_TEXT
+            if repeat:
+                text = REPEAT_ALERT
+            elif relay.cfg.breaker_quick_resume_minutes:
+                text = QUICK_ALERT
+            else:
+                text = REVIEW_ALERT if relay.cfg.breaker_ack_endpoint else ALERT_TEXT
             sent_id = relay.gowa.send_text(end.chat, text, key, device_id=end.device_id)
             if isinstance(sent_id, str) and 0 < len(sent_id) <= 256 and "\0" not in sent_id:
                 result, reference = "accepted", _ref(relay, end, sent_id)
@@ -125,7 +140,7 @@ def deliver(relay):
         log.warning("breaker alert not confirmed (%s); relay stays paused", result)
 
 
-def _send_ack_notice(relay, trip, end, key, sent_at):
+def _send_ack_notice(relay, trip, end, key, sent_at, *, repeat=False):
     """Finish the synchronous, already recorded attempt; never replay on startup."""
     from .core import _never_reached, _provider_throttle
 
@@ -140,8 +155,8 @@ def _send_ack_notice(relay, trip, end, key, sent_at):
                                               "AND resumed_at IS NULL", (trip,)).fetchone())
         if permitted:
             posting = True
-            ref = relay.gowa.send_text(end.chat, NOTICE_TEXT.format(trip=trip), key,
-                                       device_id=end.device_id)
+            text = (REPEAT_NOTICE if repeat else NOTICE_TEXT).format(trip=trip)
+            ref = relay.gowa.send_text(end.chat, text, key, device_id=end.device_id)
             result = ("accepted" if isinstance(ref, str) and 0 < len(ref) <= 256
                       and "\0" not in ref else "uncertain")
     except Exception as exc:
@@ -167,6 +182,101 @@ def ack_notice_status(db, trip):
     return row[0] if row else None
 
 
+def _claim_notice(relay, trip, pair, end, now):
+    """Caller owns the DB transaction. The old notice slot serves both notice types."""
+    key = relay._hash("same-chat-ack-quota", trip)
+    allowed = (relay.gowa is not None and _permit(relay, trip) and not _cooling(relay)
+               and not _slot_used(relay, pair, end.account_jid, now, ack=True))
+    if not relay.db.execute("INSERT OR IGNORE INTO v2_ack_notice VALUES (?,?,?)",
+                            (trip, "sending" if allowed else "blocked", key)).rowcount:
+        return None
+    if allowed:
+        relay.db.execute("INSERT INTO v2_quota VALUES (?,?,?,?,1,0)",
+                         (key, now, relay._hash(pair.id), relay._hash("account", end.account_jid)))
+        return key
+    return None
+
+
+def deliver_repeat(relay):
+    """Try the review slot once for a fresh repeat trip, independent of the alert slot."""
+    end = relay.cfg.breaker_ack_endpoint
+    if not end:
+        return
+    pair = relay.cfg.routes[(end.device_id, end.chat)][0]
+    with relay.lock, relay.db:
+        row = relay.db.execute("SELECT trip, at FROM v2_trip JOIN v2_repeat_trip USING(trip) "
+                               "WHERE resumed_at IS NULL").fetchone()
+        if not row:
+            return
+        trip, at = row
+        if ack_notice_status(relay.db, trip) is not None:
+            return
+        # Claim only once: even a blocked or interrupted attempt isn't re-sent.
+        key = _claim_notice(relay, trip, pair, end, relay.clock())
+    if key:
+        _send_ack_notice(relay, trip, end, key, at, repeat=True)
+
+
+def _quick_ready(relay, trip, when, now):
+    """Check again after the network probe, with local state serialized."""
+    if not _permit(relay, trip) or _cooling(relay) or is_repeat(relay.db, trip):
+        return False
+    watch = quick_state(relay.db)
+    if watch and now <= watch[1]:
+        return False
+    # Never clear the ledger while any operation is unfinished or recent delivery
+    # was uncertain. Keep ordinary quota, mappings, cooldowns and dedupe intact.
+    since = when - relay.cfg.breaker_window_minutes * 60
+    return (not relay.db.execute("SELECT 1 FROM v2_quota WHERE done=0 LIMIT 1").fetchone()
+            and not relay.db.execute("SELECT 1 FROM v2_traffic WHERE done=0 LIMIT 1").fetchone()
+            and not any(relay.db.execute(f"SELECT 1 FROM {table} WHERE status='pending' OR "
+                                         "(status='uncertain' AND at>=?) LIMIT 1", (since,)).fetchone()
+                        for table in ("v2_seen", "v2_reaction")))
+
+
+def _quick_resume(relay, trip, when, sent_at, reference):
+    if not relay.gowa or not relay.cfg.breaker_quick_resume_minutes:
+        return False
+    with relay.lock:
+        if not _quick_ready(relay, trip, when, relay.clock()):
+            return False
+    try:
+        # Probe every configured linked device: the breaker pauses the whole relay.
+        ends = {end.device_id: end for _, end, _ in relay.cfg.routes.values()}
+        if set(ends) != set(relay.cfg.accounts) or not all(
+                relay.gowa.ready_for(end) is True for end in ends.values()):
+            return False
+        with stop_guard(relay.stop_file), relay.lock:
+            with relay.db:
+                relay.db.execute("BEGIN IMMEDIATE")
+                now = relay.clock()
+                if not (-60 <= now - sent_at <= relay.cfg.max_message_age_seconds
+                        and _quick_ready(relay, trip, when, now)):
+                    return False
+                if not relay.db.execute("UPDATE v2_trip SET acked_at=?, resumed_at=? WHERE trip=? "
+                                        "AND resumed_at IS NULL AND acked_at IS NULL "
+                                        "AND delivery='accepted' AND ref=?",
+                                        (now, now, trip, reference)).rowcount:
+                    return False
+                relay.db.execute("DELETE FROM v2_traffic")
+                relay.db.execute("INSERT OR REPLACE INTO v2_quick_resume VALUES (1,?,?)",
+                                 (now, now + relay.cfg.breaker_quick_resume_minutes * 60))
+            # Commit before removing only this breaker-owned marker. A crash or
+            # file failure here leaves STOP in place; it cannot silently unpause.
+            if not _permit(relay, trip):
+                return False
+            relay.stop_file.unlink()
+            relay.breaker.local_stop = None
+    except (OSError, sqlite3.Error):
+        log.warning("quick resume could not finish; inspect relay status")
+        return False
+    except Exception:
+        # Readiness failed / unknown. Do not infer the provider is available.
+        return False
+    log.info("breaker quick resume completed; repeat-trip review window active")
+    return True
+
+
 def acknowledge(relay, payload, msg_id, sent_at, pair, src, dst):
     """Called only after GOWA signature and the existing `_accept` route checks."""
     if src != relay.cfg.breaker_alert_endpoint or relay.cfg.dry_run:
@@ -174,34 +284,33 @@ def acknowledge(relay, payload, msg_id, sent_at, pair, src, dst):
     target, emoji = payload.get("reacted_message_id"), payload.get("reaction")
     if not isinstance(target, str) or not 0 < len(target) <= 256 or "\0" in target:
         return None
-    with relay.lock, relay.db:
-        row = relay.db.execute("SELECT trip, at, acked_at FROM v2_trip WHERE "
-                               "resumed_at IS NULL AND delivery='accepted' AND ref=?",
-                               (_ref(relay, src, target),)).fetchone()
+    reference = _ref(relay, src, target)
+    with relay.lock:
+        active_only = "" if relay.cfg.breaker_quick_resume_minutes else "AND resumed_at IS NULL"
+        row = relay.db.execute("SELECT trip, at, acked_at, resumed_at FROM v2_trip WHERE "
+                               f"delivery='accepted' AND ref=? {active_only} "
+                               "ORDER BY at DESC LIMIT 1", (reference,)).fetchone()
         if not row:
             return None
-        trip, when, acked = row
-        if (sent_at < int(when) or not isinstance(emoji, str) or len(emoji) > 4
-                or not THUMBS_UP.fullmatch(emoji)):
+        trip, when, acked, resumed = row
+        if (resumed is not None or sent_at < int(when) or not isinstance(emoji, str)
+                or len(emoji) > 4 or not THUMBS_UP.fullmatch(emoji)):
             return "alert_reaction_ignored"
         if acked is not None:
             return "alert_ack_duplicate"
+    if _quick_resume(relay, trip, when, sent_at, reference):
+        return "alert_quick_resumed"
+    with relay.lock, relay.db:
         now = relay.clock()
-        # Claim against the live trip, atomically with the one-shot notice record.
-        # An external operator can clear the latch before this write, not during it.
+        if not (-60 <= now - sent_at <= relay.cfg.max_message_age_seconds):
+            return "alert_reaction_ignored"
         if not relay.db.execute("UPDATE v2_trip SET acked_at=? WHERE trip=? AND "
                                 "resumed_at IS NULL AND acked_at IS NULL",
                                 (now, trip)).rowcount:
             return "alert_reaction_ignored"
-        if relay.cfg.breaker_ack_endpoint != dst:
+        if is_repeat(relay.db, trip) or relay.cfg.breaker_ack_endpoint != dst:
             return "alert_acknowledged"
-        key = relay._hash("same-chat-ack-quota", trip)
-        allowed = (relay.gowa is not None and _permit(relay, trip) and not _cooling(relay)
-                   and not _slot_used(relay, pair, dst.account_jid, now, ack=True))
-        relay.db.execute("INSERT INTO v2_ack_notice VALUES (?,?,?)",
-                         (trip, "sending" if allowed else "blocked", key))
-        if not allowed:
+        key = _claim_notice(relay, trip, pair, dst, now)
+        if not key:
             return "ack_notice_blocked"
-        relay.db.execute("INSERT INTO v2_quota VALUES (?,?,?,?,1,0)",
-                         (key, now, relay._hash(pair.id), relay._hash("account", dst.account_jid)))
     return _send_ack_notice(relay, trip, dst, key, sent_at)
