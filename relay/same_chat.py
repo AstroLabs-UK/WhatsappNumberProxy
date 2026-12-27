@@ -267,6 +267,8 @@ def _quick_resume(relay, trip, when, sent_at, reference):
                 return False
             relay.stop_file.unlink()
             relay.breaker.local_stop = None
+            if relay.cfg.breaker_quick_resume_clears_minute:
+                relay.clear_minute()    # still locked: nothing has sent since the resume
     except (OSError, sqlite3.Error):
         log.warning("quick resume could not finish; inspect relay status")
         return False

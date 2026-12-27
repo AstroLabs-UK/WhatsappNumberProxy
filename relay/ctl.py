@@ -21,6 +21,8 @@ def check_config(path):
     try:
         cfg = config.load(path)
         config.check_alert_events(cfg, os.environ.get("WEBHOOK_EVENTS", "message"))
+        config.check_typing_events(cfg, os.environ.get("WEBHOOK_EVENTS", "message"),
+                                   os.environ.get("WHATSAPP_PRESENCE_ON_CONNECT", "unavailable"))
         for name in ("GOWA_PASSWORD", "WEBHOOK_SECRET"):
             config.secret(name)
     except (OSError, ValueError, TypeError) as exc:
@@ -41,9 +43,14 @@ def check_config(path):
     if cfg.breaker_quick_resume_minutes:
         print(f"quick resume on: one thumbs-up resume, then repeat trips held for review "
               f"for {cfg.breaker_quick_resume_minutes}m")
+        if cfg.breaker_quick_resume_clears_minute:
+            print("quick resume also clears the per-minute count: up to "
+                  f"{2 * cfg.account_max_per_minute} ordinary sends can fall in one minute")
     elif cfg.breaker_ack_endpoint:
         print("acknowledgement notice configured, with a separate extra send a minute; "
               "the reaction never resumes forwarding")
+    if cfg.typing_route:
+        print("typing mirror configured for one direction; handset support unverified")
     if cfg.forward_reactions:
         print("reactions also need WEBHOOK_EVENTS=message,message.reaction for gowa")
 

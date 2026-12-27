@@ -19,9 +19,10 @@ The recipient sees the spare number as the sender. The relay uses ordinary Whats
 | Several isolated pairs | `accounts` + `pairs` | See `config.pairs.example.json`. Legacy one-pair config needs no edits |
 | Photo, video, voice note, audio, document, sticker | `forward_media` | See accepted formats below |
 | Reactions: add, change, remove | `forward_reactions` + `WEBHOOK_EVENTS` | Only for messages the relay forwarded or received and mapped |
+| One-way typing indicator (experimental) | `typing_from` + opt-in online status | Text typing only, on one existing pair |
 | Read receipt on the source message | `mark_read_on_reply` | After any successful forward, quoted or not (the key name is historical) |
 
-**Never forwarded:** groups, broadcasts, calls, presence, history, view-once, disappearing media, video notes, locations, contacts, polls, edits and deletions. Plain text in a disappearing chat is still forwarded, as before.
+**Never forwarded:** groups, broadcasts, calls, contact online/offline status, history, view-once, disappearing media, video notes, locations, contacts, polls, edits and deletions. Plain text in a disappearing chat is still forwarded, as before.
 
 ### Pairs
 
@@ -67,6 +68,58 @@ Dry runs are counted only against other dry runs, in both modes, and never latch
 
 Set `"forward_reactions": true`, add `WEBHOOK_EVENTS=message,message.reaction` to `.env`, then run `docker compose up -d --no-build`. Leave raw events, outgoing events, auto-read and auto-download off.
 
+### Typing indicator (experimental)
+
+Off by default. The proxy can mirror incoming text typing from one existing
+endpoint to its counterpart. In a legacy setup that means Instinct to personal
+only. The relay never fakes a typing signal based on a forwarded message.
+Supported on a single linked account. No groups, other contacts, or recording
+indicators are mirrored, and this feature sends no messages or read receipts.
+
+**Before enabling:** [GOWA's docs](https://github.com/aldinokemal/go-whatsapp-web-multidevice/blob/cc9fb54a997902514c3cbfd9b6b0332e3a919100/docs/webhook-payload.md#chat-presence-events)
+say the linked session must be marked available to receive typing events.
+That can make the proxy number appear online to other people according to its
+WhatsApp privacy settings, even while forwarding is paused. Only opt in if that
+is acceptable. Confirm GOWA has only the intended proxy account linked before
+enabling: this GOWA setting applies to every linked slot on that instance.
+Offline tests do not prove that Instinct emits typing for the
+proxy chat, that WhatsApp delivers those events to the linked session, or that
+an indicator or clear reaches the handset. Test all three before relying on it.
+
+After checking the exact existing source endpoint, add a top-level entry to
+`config.json` (example IDs only):
+
+```json
+"typing_from": {"device_id": "relay", "chat": "20000000012@s.whatsapp.net"}
+```
+
+In `.env` add `chat_presence` to the existing `WEBHOOK_EVENTS` list (for example,
+`WEBHOOK_EVENTS=message,message.reaction,chat_presence` when reactions are already
+subscribed). Set `WHATSAPP_PRESENCE_ON_CONNECT=available`. Keep presence pulse,
+raw webhooks, outgoing webhooks and auto-read off. Keep the existing webhook
+secret and private network. Run `check-config` against the staged environment
+before a supervised GOWA and relay restart. If there is a device-specific
+webhook filter, it must also allow `chat_presence` on the existing signed path.
+
+The relay drops stale, duplicate, out-of-order and mismatched updates. If GOWA
+provides a LID and a normalized phone JID for the same sender, the relay checks
+that pairing in the signed event. It never guesses the match. Only one pulse is
+active at a time. There is at most one start attempt every six seconds per
+running relay and at most one clear attempt per start. The clear is attempted on
+an incoming pause, a forwarding pause or expiry (six seconds from the local
+start attempt, plus the timer check). New starts are blocked during STOP, breaker
+latch, transition hold, message limit or provider cooldown. The clear can run
+during STOP because it only removes our signal. If GOWA is unreachable, the
+relay crashes, or the provider has throttled the account, clearing depends on
+WhatsApp's own expiry. The handset timing is not verified. Typing doesn't use
+message slots or count toward a breaker trip. It is never queued, replayed or
+retried. No chat-presence payload or typing state is stored by the relay.
+
+To turn this off, remove `typing_from` and `chat_presence`, restore
+`WHATSAPP_PRESENCE_ON_CONNECT=unavailable` (or remove the override) and recreate
+both services when it is safe to restart them. No pairing or data reset is
+needed. Remove `typing_from` before rolling back to a version that predates it.
+
 ### Media
 
 Bytes, declared MIME type and any document extension must agree, otherwise nothing is sent. Accepted: JPEG/PNG photos; MP4/MKV/AVI video; Ogg Opus voice notes; Ogg, MP3, M4A, AAC, AMR, WAV, FLAC audio; WebP stickers; and as documents PDF, ZIP, Office/OpenDocument, TXT, CSV and the image, video and audio types above. `max_media_bytes` (default 15 MB) and `media_download_timeout_seconds` apply. The relay only reads GOWA's `statics/media/` path and never follows a URL from a message. GOWA may re-encode voice and stickers.
@@ -82,7 +135,7 @@ The pinned GOWA passes exactly the one message ID to WhatsApp, on the account an
 ### Delivery, STOP and checks
 
 - Only requests that never reached GOWA (connection refused or name lookup failed) are retried, up to three attempts. Timeouts and server errors are recorded as uncertain and never replayed. `python -m relay.ctl status` shows the counts.
-- STOP and dry run block sends, retries, downloads, reactions and receipts. A request already in flight cannot be recalled.
+- STOP and dry run block sends, retries, downloads, reactions, receipts and typing starts. A request already in flight cannot be recalled. A typing clear may still run during STOP.
 - `python -m relay.ctl check-config` validates config and secrets offline. `python -m relay.ctl ready` checks only the local relay and state database, not WhatsApp.
 - Mappings and dedupe survive restarts and expire after `id_map_ttl_seconds` (dedupe is kept at least an hour).
 
@@ -196,9 +249,9 @@ the app if that happens. If the quick-resume safety checks fail, the existing
 acknowledgement notice may still ask the assistant to check. Use `ctl stop` for
 manual stops so it cannot race the automatic removal of the breaker-owned marker.
 
-Only the traffic breaker counts reset. The ordinary quotas, alert slots,
-dedupe and mappings remain. A full ordinary minute can still drop traffic until
-slots free. Delayed webhooks from the pause (including the resume second, since
+By default only the traffic breaker counts reset. The ordinary quotas, alert
+slots, dedupe and mappings remain. A full ordinary minute can still drop traffic
+until slots free (see the option below). Delayed webhooks from the pause (including the resume second, since
 WhatsApp timestamps have second precision) are not forwarded. Nothing is replayed.
 
 A second breaker trip during the stored watch window, measured from quick
@@ -213,7 +266,30 @@ unconfirmed notification does not clear the second pause. `ctl breaker-check`
 shows whether this is a repeat trip and the review notice result. If no alert or
 follow-up comes through, use the app to request a check.
 
-Remove `quick_resume_minutes` to go back to acknowledgement-only behavior.
+**Optional: clear the per-minute count too (off unless opted in).** Add
+`"quick_resume_clears_minute": true` next to `quick_resume_minutes`, which must
+then be at least 10. A completed quick resume (your thumbs-up on the current
+alert) also stops counting earlier ordinary sends toward the pair and account
+per-minute caps. So with caps of 10, **up to 20 ordinary messages can go in one
+minute**, plus the separate alert or notice. That is a bigger burst for WhatsApp
+to judge. It happens at most once per watch window.
+
+Nothing else clears the count: not a repeat trip, an old or duplicate reaction,
+a restart, STOP, a transition hold or a provider cooldown. The alert and notice
+slots, hourly send history, dedupe and repeated-text protection are unchanged,
+and dropped messages are not replayed. A restart within a minute of a quick
+resume counts those earlier sends again, which is the stricter side.
+
+A repeat trip can be reached sooner because sends are not held back first. With
+40-in-5 and 10 a minute it still needs at least 3 minutes. If the breaker
+threshold is 10 or less, a repeat trip can happen within seconds; its in-chat
+alert may then be blocked by the one-a-minute alert slot, while the review
+notice has its own slot.
+
+To turn it off, remove the line. Remove it before going back to an older
+version, which rejects unknown `breaker` keys.
+
+Remove `quick_resume_minutes` (and `quick_resume_clears_minute`) to go back to acknowledgement-only behavior.
 Changing or disabling this setting does not clear a latched trip. Keep `data/`
 and the existing config/route secrets on upgrade. Test both trips under supervision
 before relying on quick resume on a real handset.

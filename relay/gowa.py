@@ -36,15 +36,23 @@ class Gowa:
             raise RuntimeError("GOWA did not confirm the send")
         return reply["results"]["message_id"]
 
-    def ready_for(self, endpoint):
+    def ready_for(self, endpoint, timeout=None):
         path = "/devices/" + urllib.parse.quote(endpoint.device_id, safe="") + "/status"
-        result = self.request("GET", path, device_id=endpoint.device_id)
+        options = {} if timeout is None else {"timeout": timeout}
+        result = self.request("GET", path, device_id=endpoint.device_id, **options)
         status = result.get("results") or {}
         return (result.get("code") == "SUCCESS"
                 and status.get("device_id") == endpoint.device_id
                 and status.get("jid") == endpoint.account_jid
                 and status.get("is_connected") is True
                 and status.get("is_logged_in") is True)
+
+    def send_typing(self, endpoint, action):
+        reply = self.request("POST", "/send/chat-presence",
+                             {"phone": endpoint.chat, "action": action},
+                             timeout=2, device_id=endpoint.device_id)
+        if reply.get("code") != "SUCCESS":
+            raise RuntimeError("GOWA did not confirm chat presence")
 
     def send_text(self, jid, text, idempotency_key, reply_message_id=None, device_id=None):
         body = {"phone": jid, "message": text}

@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import media, same_chat
+from .typing_mirror import TypingMirror
 from .breaker import Breaker, quick_state
 
 log = logging.getLogger("relay")
@@ -170,10 +171,14 @@ class Relay:
         if unfinished:
             log.warning("%d send(s) interrupted earlier are uncertain; not replayed", unfinished)
         self.paused = set()         # pairs whose local pause has been logged
+        # Set only by a completed quick resume that opted in. Kept in memory, so a
+        # restart goes back to counting every send from the last minute.
+        self.cleared_keys, self.cleared_at = frozenset(), 0.0
         self.hold_until = self._guard_transition()
         self._backfill_quota()
         self.breaker = Breaker(cfg, self.db, self.lock, clock, self._hash, self.stop_file,
                                notifier, ack_secret, hash_key)
+        self.typing = TypingMirror(self) if cfg.typing_route and not cfg.dry_run and gowa else None
         self._deliver_alert()
 
     def _deliver_alert(self):
@@ -320,7 +325,7 @@ class Relay:
     def _counted(self):
         return SIMULATED if self.cfg.dry_run else LIVE
 
-    def _minute_pause(self, pair, jid, now):
+    def _minute_pause(self, pair, jid, now, *, quiet=False):
         """per_minute mode: True if the pair cap or the sending account's budget is used."""
         number = self.cfg.pairs.index(pair) + 1
         full = []
@@ -328,16 +333,19 @@ class Relay:
                 ("pair", self._hash(pair.id), self.cfg.max_per_minute),
                 ("account", self._hash("account", jid), self.cfg.account_max_per_minute)):
             # An unfinished send stays counted however long it takes.
-            times = sorted(at if done else now for at, done in self.db.execute(
-                f"SELECT at, done FROM v2_quota WHERE {scope}=? AND live=? "
+            times = sorted(at if done else now for key, at, done in self.db.execute(
+                f"SELECT key, at, done FROM v2_quota WHERE {scope}=? AND live=? "
                 "AND (done=0 OR at>?) "
                 # Breaker notices have separate slots (same_chat).
                 "AND key NOT IN (SELECT key FROM v2_alert_quota) "
                 "AND NOT EXISTS (SELECT 1 FROM v2_ack_notice WHERE quota_key=v2_quota.key)",
-                (value, int(not self.cfg.dry_run), now - 60)))
-            times = sorted(times + self._previous("at>?", now - 60))
+                (value, int(not self.cfg.dry_run), now - 60))
+                if key not in self.cleared_keys)
+            times = sorted(times + self._previous("at>?", max(now - 60, self.cleared_at)))
             if len(times) >= cap:
                 full.append((times[len(times) - cap] + 60, scope))
+        if quiet:
+            return bool(full)
         if full:
             until, scope = max(full)
             self.paused.add(number)
@@ -349,6 +357,13 @@ class Relay:
             self.paused.discard(number)
             log.info("local pause over: pair=#%d", number)
         return False
+
+    def clear_minute(self):
+        """Stop counting finished sends toward the ordinary per-minute caps. Rows stay
+        for the hour, and alert and notice slots are tracked separately. Holds lock."""
+        self.cleared_keys = frozenset(
+            row[0] for row in self.db.execute("SELECT key FROM v2_quota WHERE done=1"))
+        self.cleared_at = self.clock()
 
     def _reserve(self, key, pair, jid, now):
         with self.db:
@@ -420,6 +435,8 @@ class Relay:
         if not isinstance(event, dict):
             return "not_a_message"
         name = event.get("event")
+        if name == "chat_presence":
+            return self.typing.handle(event) if self.typing else "typing_disabled"
         if name == "message.reaction":
             if not (self.cfg.forward_reactions or self.cfg.breaker_alert_endpoint):
                 return "reactions_disabled"
@@ -728,6 +745,34 @@ class Relay:
                               "no automatic end, run ctl start", window)
                 return "rate_limited"
         return "pending"
+
+    def _send_typing(self, dst, action):
+        try:
+            self.gowa.send_typing(dst, action)
+            return True
+        except Exception as exc:
+            throttle = _provider_throttle(exc)
+            if throttle:
+                code, retry_after, _ = throttle
+                self._cool(dst.account_jid, code, retry_after)
+            return False
+
+    def typing_paused(self, pair, dst):
+        # A read-only check: typing may neither trip STOP nor reserve a slot.
+        with self.lock:
+            now = self.clock()
+            if (self.stop_file.exists() or self.breaker.latched() or now < self.hold_until
+                    or self._cooling(dst.account_jid)):
+                return True
+            if self.cfg.rate_limit_mode == "per_minute":
+                return self._minute_pause(pair, dst.account_jid, now, quiet=True)
+            for window, cap in ((60, self.cfg.max_per_minute), (3600, self.cfg.max_per_hour)):
+                since = now - window
+                used = self.db.execute(f"SELECT COUNT(*) FROM v2_seen WHERE {LIVE} AND at>?",
+                                       (since,)).fetchone()[0]
+                if used + len(self._previous("at>?", since)) >= cap:
+                    return True
+            return False
 
     def _reaction_gate(self, pair, dst, now):
         if self._held():

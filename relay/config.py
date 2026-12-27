@@ -54,6 +54,8 @@ class Config:
     breaker_alert_endpoint: Endpoint = None  # explicit existing one-to-one endpoint
     breaker_ack_endpoint: Endpoint = None    # explicit counterpart of the alert endpoint
     breaker_quick_resume_minutes: int = None  # opt-in repeat-trip watch
+    breaker_quick_resume_clears_minute: bool = False  # opt-in, with quick resume
+    typing_route: tuple = None  # one direction, same linked account
     routes: dict = field(default_factory=dict)      # (device_id, chat) -> (pair, src, dst)
     accounts: dict = field(default_factory=dict)    # device_id -> account JID
 
@@ -144,7 +146,7 @@ def parse(data):
     if not isinstance(data, dict):
         raise ValueError("config must be a JSON object")
     options = set(BOOLS) | set(INTS) | {"rate_limit_mode"}
-    unknown = set(data) - options - set(LEGACY_KEYS) - {"accounts", "pairs", "breaker"}
+    unknown = set(data) - options - set(LEGACY_KEYS) - {"accounts", "pairs", "breaker", "typing_from"}
     if unknown:
         raise ValueError(f"unknown config keys: {sorted(unknown)}")
     multi = "pairs" in data or "accounts" in data
@@ -155,10 +157,21 @@ def parse(data):
     for pair in pairs:
         routes[(pair.a.device_id, pair.a.chat)] = (pair, pair.a, pair.b)
         routes[(pair.b.device_id, pair.b.chat)] = (pair, pair.b, pair.a)
+    typing_route = None
+    if "typing_from" in data:
+        source = data["typing_from"]
+        _keys(source, {"device_id", "chat"}, set(), "typing_from")
+        chat = _jid(source["chat"], "typing_from chat")
+        device = source["device_id"]
+        typing_route = routes.get((device, chat)) if isinstance(device, str) else None
+        if len(accounts) != 1 or typing_route is None:
+            raise ValueError("typing_from needs one linked account and an existing endpoint")
+        if not multi and typing_route[1] != pairs[0].b:
+            raise ValueError("legacy typing_from must name the Instinct endpoint")
     breaker = {}
     if "breaker" in data:
         raw = data["breaker"]
-        _keys(raw, {"forwards", "window_minutes"}, {"operator", "same_chat_alert", "ack_notice_to", "quick_resume_minutes"},
+        _keys(raw, {"forwards", "window_minutes"}, {"operator", "same_chat_alert", "ack_notice_to", "quick_resume_minutes", "quick_resume_clears_minute"},
               "breaker")
         for key, ceiling in (("forwards", 100_000), ("window_minutes", 1440)):
             if type(raw[key]) is not int or not 1 <= raw[key] <= ceiling:
@@ -201,7 +214,16 @@ def parse(data):
             if "ack_notice_to" not in raw:
                 raise ValueError("quick_resume_minutes requires same_chat_alert and ack_notice_to")
             breaker["breaker_quick_resume_minutes"] = window
-    cfg = Config(pairs=pairs, legacy=not multi, routes=routes, accounts=accounts, **breaker,
+        if "quick_resume_clears_minute" in raw:
+            clears = raw["quick_resume_clears_minute"]
+            if type(clears) is not bool:
+                raise ValueError("quick_resume_clears_minute must be true or false")
+            # At most one clear per watch window, so never more often than every 10 minutes.
+            if clears and breaker.get("breaker_quick_resume_minutes", 0) < 10:
+                raise ValueError("quick_resume_clears_minute needs quick_resume_minutes of at least 10")
+            breaker["breaker_quick_resume_clears_minute"] = clears
+    cfg = Config(pairs=pairs, legacy=not multi, routes=routes, accounts=accounts,
+                 typing_route=typing_route, **breaker,
                  **{k: v for k, v in data.items() if k in options})
     for key in BOOLS:
         if type(getattr(cfg, key)) is not bool:
@@ -244,3 +266,11 @@ def check_alert_events(cfg, event_names):
     if cfg.breaker_alert_endpoint and not cfg.dry_run:
         if not {"message", "message.reaction"} <= set(event_names.split(",")):
             raise ValueError("same_chat_alert needs message and message.reaction webhook events")
+
+
+def check_typing_events(cfg, event_names, presence_on_connect):
+    if cfg.typing_route and not cfg.dry_run:
+        if not {"message", "chat_presence"} <= set(event_names.split(",")):
+            raise ValueError("typing_from needs message and chat_presence webhook events")
+        if presence_on_connect != "available":
+            raise ValueError("typing_from needs explicit WHATSAPP_PRESENCE_ON_CONNECT=available")

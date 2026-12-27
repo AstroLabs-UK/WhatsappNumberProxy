@@ -80,6 +80,8 @@ def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     cfg = config.load(os.environ.get("RELAY_CONFIG", "/config/config.json"))
     config.check_alert_events(cfg, os.environ.get("WEBHOOK_EVENTS", "message"))
+    config.check_typing_events(cfg, os.environ.get("WEBHOOK_EVENTS", "message"),
+                               os.environ.get("WHATSAPP_PRESENCE_ON_CONNECT", "unavailable"))
     secret = config.secret("WEBHOOK_SECRET")
     gowa = Gowa(os.environ.get("GOWA_URL", "http://gowa:3000"), "relay",
                 config.secret("GOWA_PASSWORD"))
