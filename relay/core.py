@@ -330,8 +330,9 @@ class Relay:
             times = sorted(at if done else now for at, done in self.db.execute(
                 f"SELECT at, done FROM v2_quota WHERE {scope}=? AND live=? "
                 "AND (done=0 OR at>?) "
-                # The breaker alert has its own slot (same_chat).
-                "AND key NOT IN (SELECT key FROM v2_alert_quota)",
+                # Breaker notices have separate slots (same_chat).
+                "AND key NOT IN (SELECT key FROM v2_alert_quota) "
+                "AND NOT EXISTS (SELECT 1 FROM v2_ack_notice WHERE quota_key=v2_quota.key)",
                 (value, int(not self.cfg.dry_run), now - 60)))
             times = sorted(times + self._previous("at>?", now - 60))
             if len(times) >= cap:

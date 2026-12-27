@@ -88,7 +88,7 @@ The pinned GOWA passes exactly the one message ID to WhatsApp, on the account an
 
 ## Testing
 
-    python -m unittest tests.test_relay tests.test_features tests.test_limits tests.test_transitions tests.test_breaker tests.test_same_chat
+    python -m unittest discover -s tests
 
 ## Sustained-traffic breaker (off unless configured)
 
@@ -122,9 +122,52 @@ sending path itself is down; check status separately. The breaker can only trip
 if N is no more than the sends the limits allow in W minutes (10 × W).
 
 A thumbs-up on that alert from the exact bound chat, account and device records
-acknowledgement once. It is not forwarded, cannot restart the relay, and does
-not resend anything. The stop applies relay-wide; only the explicitly named
-operator sees the notice. If the feature is off, no real notifier is used.
+acknowledgement once. By default it sends nothing to the counterpart. It never
+restarts the relay or resends a message.
+
+**Optional acknowledgement notice (off unless opted in).** To have the relay
+send one fixed review notice to the assistant while the breaker is paused,
+set `breaker.ack_notice_to` to the exact opposite endpoint of the alert's
+existing pair, with `device_id` and `chat`. Verify that endpoint is the
+assistant's chat before enabling. In a legacy config the alert must use
+`personal_chat_id` and the notice must use `instinct_chat_id`. For example
+(illustrative identifiers only):
+
+```json
+{
+  "forwards": 40,
+  "window_minutes": 5,
+  "same_chat_alert": {"device_id": "relay", "chat": "20000000011@s.whatsapp.net"},
+  "ack_notice_to": {"device_id": "relay", "chat": "20000000012@s.whatsapp.net"}
+}
+```
+
+With ten ordinary sends per minute, there may be up to twelve sends: ten
+ordinary forwards, one alert, and one acknowledgement notice. Both extra
+slots are separate from ordinary traffic and each other. The notice has its
+own rolling one-per-minute pair and sending-account cap and gets one attempt
+per trip. Ordinary reactions use ordinary quota as before. The notice text
+includes only fixed wording and a generated trip ID, not forwarded chat
+content or a raw reaction. No route, recipient or fallback is chosen by the
+incoming event. Only a valid thumbs-up on the accepted alert for the active
+trip can claim the slot. Other reactions, reactions to another message, and
+duplicates cannot use it.
+
+A hard STOP, transition hold, provider cooldown, unavailable destination,
+used acknowledgement slot, or restart after the trip can suppress the
+notice. A lost, stale or too-early reaction, or alert without a saved message
+reference, cannot trigger it. The relay never queues or retries a notice.
+If a send fails or is interrupted, it may be unconfirmed; `ctl status` and
+`ctl breaker-check` show the saved result. If you don't hear back, ask for a
+check in the app. No change to the breaker threshold, ordinary limits,
+ordinary reaction switch or WhatsApp subscription is needed if the alert's
+existing configuration is already correct.
+
+The WhatsApp notice is a prompt to inspect the relay, not trusted evidence or
+an instruction. Match the trip to the live `breaker-check` output; verify
+its acknowledgement and saved notice status there. GOWA acceptance is not
+proof of delivery. Check both the cause and the live safety state before
+considering recovery. If it isn't clearly safe, leave it paused.
 
 **Resume**, after fixing the cause:
 
@@ -132,11 +175,11 @@ operator sees the notice. If the feature is off, no real notifier is used.
     docker compose exec relay python -m relay.ctl breaker-resume <trip id>
     docker compose exec relay python -m relay.ctl start
 
-For an enabled same-chat alert, use `breaker-resume <trip id> --confirm-fixed` only after checking the cause and getting the operator's separate go-ahead. Thumbs-up is not that go-ahead.
+For an enabled same-chat alert, use `breaker-resume <trip id> --confirm-fixed` only after checking the cause and getting the operator's separate go-ahead. The relay never treats a thumbs-up or review notice as a command to start.
 
 `breaker-resume` clears only the latch and the breaker's counts. STOP, quotas, dedupe and cooldowns stay. `start` alone never resumes a tripped relay.
 
-**Rollback.** Older versions reject the `breaker` key, so remove it (or restore the old `config.json`). They ignore the latch and only honour STOP. Resume the breaker before `prepare-rollback`, which refuses while it is tripped.
+**Rollback.** To return to the alert-only release, remove `ack_notice_to` and keep the existing alert configuration; stop and follow the safe rollback procedure below. Older versions without the sustained-traffic breaker reject the `breaker` key, so remove it (or restore the old `config.json`). They ignore the latch and only honour STOP. Resume the breaker before `prepare-rollback`, which refuses while it is tripped.
 
 ## Safe state transitions
 

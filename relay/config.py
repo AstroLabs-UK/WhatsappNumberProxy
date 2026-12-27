@@ -52,6 +52,7 @@ class Config:
     breaker_window_minutes: int = None
     breaker_operator: str = None          # who may acknowledge an alert
     breaker_alert_endpoint: Endpoint = None  # explicit existing one-to-one endpoint
+    breaker_ack_endpoint: Endpoint = None    # explicit counterpart of the alert endpoint
     routes: dict = field(default_factory=dict)      # (device_id, chat) -> (pair, src, dst)
     accounts: dict = field(default_factory=dict)    # device_id -> account JID
 
@@ -156,7 +157,8 @@ def parse(data):
     breaker = {}
     if "breaker" in data:
         raw = data["breaker"]
-        _keys(raw, {"forwards", "window_minutes"}, {"operator", "same_chat_alert"}, "breaker")
+        _keys(raw, {"forwards", "window_minutes"}, {"operator", "same_chat_alert", "ack_notice_to"},
+              "breaker")
         for key, ceiling in (("forwards", 100_000), ("window_minutes", 1440)):
             if type(raw[key]) is not int or not 1 <= raw[key] <= ceiling:
                 raise ValueError(f"breaker {key} must be a whole number from 1 to {ceiling}")
@@ -178,6 +180,19 @@ def parse(data):
             if route is None:
                 raise ValueError("same_chat_alert must name one existing endpoint")
             breaker["breaker_alert_endpoint"] = route[1]
+        if "ack_notice_to" in raw:
+            if "same_chat_alert" not in raw:
+                raise ValueError("ack_notice_to requires same_chat_alert")
+            target = raw["ack_notice_to"]
+            _keys(target, {"device_id", "chat"}, set(), "ack_notice_to")
+            device = _name(target["device_id"], "ack_notice_to device_id")
+            chat = _jid(target["chat"], "ack_notice_to chat")
+            counterpart = route[2]
+            if (device, chat) != (counterpart.device_id, counterpart.chat):
+                raise ValueError("ack_notice_to must be the exact counterpart of same_chat_alert")
+            if not multi and (route[1] != pairs[0].a or counterpart != pairs[0].b):
+                raise ValueError("ack_notice_to needs the legacy personal-to-Instinct route")
+            breaker["breaker_ack_endpoint"] = counterpart
     cfg = Config(pairs=pairs, legacy=not multi, routes=routes, accounts=accounts, **breaker,
                  **{k: v for k, v in data.items() if k in options})
     for key in BOOLS:

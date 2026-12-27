@@ -7,9 +7,10 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+from contextlib import closing
 from pathlib import Path
 
-from . import config
+from . import config, same_chat
 from .breaker import active_trip, describe
 from .core import settled_at
 from .gowa import Gowa
@@ -37,6 +38,9 @@ def check_config(path):
     if cfg.breaker_alert_endpoint:
         print("same-chat alert configured, with 1 extra send a minute for the alert only; "
               "handset delivery is not guaranteed")
+    if cfg.breaker_ack_endpoint:
+        print("acknowledgement notice configured, with a separate extra send a minute; "
+              "the reaction never resumes forwarding")
     if cfg.forward_reactions:
         print("reactions also need WEBHOOK_EVENTS=message,message.reaction for gowa")
 
@@ -116,6 +120,8 @@ def breaker_check(data_dir, config_path, now=None):
                 failures.append("a transition hold is active")
             if row and row[3] == "sending":
                 failures.append("the breaker alert may still be in flight")
+            if row and same_chat.ack_notice_status(db, row[0]) == "sending":
+                failures.append("the acknowledgement notice may still be in flight")
             if db.execute("SELECT 1 FROM v2_cooldown WHERE until>?", (now,)).fetchone():
                 failures.append("a provider cooldown is active")
             if any(db.execute(f"SELECT 1 FROM {table} WHERE status='pending'").fetchone()
@@ -194,6 +200,21 @@ def problems(data_dir):
     return totals
 
 
+def show_ack_notice(data_dir, trip):
+    try:
+        with closing(_database(data_dir)) as db:
+            state = same_chat.ack_notice_status(db, trip)
+            if state:
+                print("acknowledgement notice: " + {
+                    "accepted": "accepted by GOWA (recipient delivery unverified)",
+                    "blocked": "not sent (guard or transport unavailable)",
+                    "not_sent": "not sent (provider refused or unreachable)",
+                    "sending": "in progress", "uncertain": "delivery unknown (will not retry)",
+                }.get(state, "delivery unknown"))
+    except sqlite3.Error:
+        print("acknowledgement notice: status unavailable")
+
+
 def main():
     command = sys.argv[1] if len(sys.argv) >= 2 else ""
     stop_file = Path(os.environ.get("RELAY_DATA", "/data")) / "STOP"
@@ -232,6 +253,7 @@ def main():
         row, failures = breaker_check(stop_file.parent, path)
         if row:
             print(describe(row))
+            show_ack_notice(stop_file.parent, row[0])
         for failure in failures:
             print(f"FAIL: {failure}")
         if not failures:
@@ -309,6 +331,7 @@ def main():
             row = None
         if row:
             print(describe(row))
+            show_ack_notice(stop_file.parent, row[0])
             print("nothing forwards until breaker-resume, then start")
     if command == "status":
         totals = problems(stop_file.parent)
