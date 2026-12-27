@@ -21,8 +21,9 @@ services:
       MCP_ENABLED: "false"
       WHATSAPP_WEBHOOK: "http://relay:8080/webhook"
       WHATSAPP_WEBHOOK_SECRET: "${WEBHOOK_SECRET:?set WEBHOOK_SECRET in .env}"
-      WHATSAPP_WEBHOOK_EVENTS: "message"
-      # To forward reactions, set to "message,message.reaction" and enable forward_reactions in config.json
+      # For reactions set WEBHOOK_EVENTS=message,message.reaction in .env and
+      # forward_reactions in config.json.
+      WHATSAPP_WEBHOOK_EVENTS: "${WEBHOOK_EVENTS:-message}"
       WHATSAPP_WEBHOOK_IGNORE_JIDS: "@g.us"
       WHATSAPP_WEBHOOK_INCLUDE_OUTGOING: "false"
       WHATSAPP_WEBHOOK_INCLUDE_RAW: "false"
@@ -48,6 +49,12 @@ services:
     volumes:
       - ./config.json:/config/config.json:ro
       - ./data:/data
+    healthcheck:
+      test: ["CMD", "python", "-m", "relay.ctl", "ready"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     logging:
       driver: json-file
       options: {max-size: "1m", max-file: "3"}

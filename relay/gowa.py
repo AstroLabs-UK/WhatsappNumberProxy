@@ -2,22 +2,30 @@
 import base64
 import json
 import os
+import time
 import urllib.parse
 import urllib.request
-from pathlib import Path
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Credentials and media requests never leave the configured GOWA host."""
+    def redirect_request(self, *args, **kwargs):
+        return None
 
 
 class Gowa:
     def __init__(self, base_url, user, password, device_id="relay"):
         self.base, self.device_id = base_url.rstrip("/"), device_id
         self.auth = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
-        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), _NoRedirect)
 
-    def request(self, method, path, body=None, headers=None, timeout=8, raw=False):
+    def request(self, method, path, body=None, headers=None, timeout=8, raw=False,
+                device_id=None):
         req = urllib.request.Request(
             self.base + path, method=method,
             data=None if body is None else json.dumps(body).encode(),
-            headers={"Authorization": self.auth, "X-Device-Id": self.device_id,
+            headers={"Authorization": self.auth, "X-Device-Id": device_id or self.device_id,
                      "Content-Type": "application/json", **(headers or {})})
         with self.opener.open(req, timeout=timeout) as res:
             data = res.read(2_000_000)
@@ -28,183 +36,117 @@ class Gowa:
             raise RuntimeError("GOWA did not confirm the send")
         return reply["results"]["message_id"]
 
-    def send_text(self, jid, text, idempotency_key, reply_message_id=None):
+    def send_text(self, jid, text, idempotency_key, reply_message_id=None, device_id=None):
         body = {"phone": jid, "message": text}
         if reply_message_id:
             body["reply_message_id"] = reply_message_id
-        reply = self.request("POST", "/send/message", body,
-                             {"Idempotency-Key": idempotency_key})
-        return self._check_send(reply)
+        return self._check_send(self.request(
+            "POST", "/send/message", body, {"Idempotency-Key": idempotency_key},
+            device_id=device_id))
 
-    def _multipart(self, path, fields, files, idempotency_key, timeout):
-        boundary = "----RelayBoundary" + base64.urlsafe_b64encode(os.urandom(12)).decode()
-        parts = []
-        for name, value in fields.items():
-            if value is None or value == "":
-                continue
-            parts.append(
-                f"--{boundary}\r\n"
-                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
-                f"{value}\r\n".encode()
-            )
-        for name, filename, content_type, data in files:
-            header = (
-                f"--{boundary}\r\n"
-                f'Content-Disposition: form-data; name="{name}"; '
-                f'filename="{filename}"\r\n'
-                f"Content-Type: {content_type}\r\n\r\n"
-            ).encode()
-            parts.append(header + data + b"\r\n")
-        parts.append(f"--{boundary}--\r\n".encode())
-        body = b"".join(parts)
+    def _upload(self, path, part, jid, data, filename, content_type, idempotency_key,
+                timeout, device_id, fields):
+        boundary = "----RelayBoundary" + base64.urlsafe_b64encode(os.urandom(18)).decode()
+        chunks = []
+        for name, value in {"phone": jid, **fields}.items():
+            if value:
+                chunks.append(f'--{boundary}\r\nContent-Disposition: form-data; '
+                              f'name="{name}"\r\n\r\n{value}\r\n'.encode())
+        chunks += [f'--{boundary}\r\nContent-Disposition: form-data; name="{part}"; '
+                   f'filename="{filename}"\r\nContent-Type: {content_type}\r\n\r\n'.encode(),
+                   data, f"\r\n--{boundary}--\r\n".encode()]
         req = urllib.request.Request(
-            self.base + path, method="POST", data=body,
-            headers={
-                "Authorization": self.auth,
-                "X-Device-Id": self.device_id,
-                "Content-Type": f"multipart/form-data; boundary={boundary}",
-                "Idempotency-Key": idempotency_key,
-            })
+            self.base + path, method="POST", data=b"".join(chunks),
+            headers={"Authorization": self.auth,
+                     "X-Device-Id": device_id or self.device_id,
+                     "Content-Type": f"multipart/form-data; boundary={boundary}",
+                     "Idempotency-Key": idempotency_key})
         with self.opener.open(req, timeout=timeout) as res:
-            data = res.read(2_000_000)
-        return self._check_send(json.loads(data))
+            return self._check_send(json.loads(res.read(2_000_000)))
 
-    def send_image(self, jid, data, filename, content_type, idempotency_key,
-                   caption=None, reply_message_id=None, timeout=60):
-        fields = {"phone": jid}
-        if caption:
-            fields["caption"] = caption
-        if reply_message_id:
-            fields["reply_message_id"] = reply_message_id
-        return self._multipart(
-            "/send/image", fields,
-            [("image", filename, content_type, data)],
-            idempotency_key, timeout)
+    def send_image(self, jid, data, filename, content_type, key, caption=None,
+                   reply_message_id=None, device_id=None):
+        return self._upload("/send/image", "image", jid, data, filename, content_type, key,
+                            60, device_id,
+                            {"caption": caption, "reply_message_id": reply_message_id})
 
-    def send_video(self, jid, data, filename, content_type, idempotency_key,
-                   caption=None, reply_message_id=None, timeout=120):
-        fields = {"phone": jid}
-        if caption:
-            fields["caption"] = caption
-        if reply_message_id:
-            fields["reply_message_id"] = reply_message_id
-        return self._multipart(
-            "/send/video", fields,
-            [("video", filename, content_type, data)],
-            idempotency_key, timeout)
+    def send_video(self, jid, data, filename, content_type, key, caption=None,
+                   reply_message_id=None, device_id=None, gif=False):
+        return self._upload("/send/video", "video", jid, data, filename, content_type, key,
+                            120, device_id,
+                            {"caption": caption, "reply_message_id": reply_message_id,
+                             "gif_playback": "true" if gif else None})
 
-    def send_audio(self, jid, data, filename, content_type, idempotency_key,
-                   ptt=False, reply_message_id=None, timeout=60):
-        fields = {"phone": jid, "ptt": "true" if ptt else "false"}
-        if reply_message_id:
-            fields["reply_message_id"] = reply_message_id
-        return self._multipart(
-            "/send/audio", fields,
-            [("audio", filename, content_type, data)],
-            idempotency_key, timeout)
+    def send_audio(self, jid, data, filename, content_type, key, ptt=False,
+                   reply_message_id=None, device_id=None):
+        return self._upload("/send/audio", "audio", jid, data, filename, content_type, key,
+                            60, device_id,
+                            {"ptt": "true" if ptt else "false",
+                             "reply_message_id": reply_message_id})
 
-    def send_file(self, jid, data, filename, content_type, idempotency_key,
-                  caption=None, reply_message_id=None, timeout=60):
-        fields = {"phone": jid}
-        if caption:
-            fields["caption"] = caption
-        if reply_message_id:
-            fields["reply_message_id"] = reply_message_id
-        return self._multipart(
-            "/send/file", fields,
-            [("file", filename, content_type, data)],
-            idempotency_key, timeout)
+    def send_file(self, jid, data, filename, content_type, key, caption=None,
+                  reply_message_id=None, device_id=None):
+        return self._upload("/send/file", "file", jid, data, filename, content_type, key,
+                            60, device_id,
+                            {"caption": caption, "reply_message_id": reply_message_id})
 
-    def send_sticker(self, jid, data, filename, content_type, idempotency_key,
-                     reply_message_id=None, timeout=60):
-        fields = {"phone": jid}
-        if reply_message_id:
-            fields["reply_message_id"] = reply_message_id
-        return self._multipart(
-            "/send/sticker", fields,
-            [("sticker", filename, content_type, data)],
-            idempotency_key, timeout)
+    def send_sticker(self, jid, data, filename, content_type, key,
+                     reply_message_id=None, device_id=None):
+        return self._upload("/send/sticker", "sticker", jid, data, filename, content_type, key,
+                            60, device_id, {"reply_message_id": reply_message_id})
 
-    def react(self, message_id, phone, emoji, idempotency_key):
-        """Empty emoji removes the reaction when the server supports removal."""
+    def react(self, message_id, phone, emoji, idempotency_key, device_id=None):
+        """An empty emoji removes the reaction."""
         reply = self.request(
             "POST", f"/message/{urllib.parse.quote(message_id, safe='')}/reaction",
-            {"phone": phone, "emoji": emoji},
-            {"Idempotency-Key": idempotency_key})
+            {"phone": phone, "emoji": emoji}, {"Idempotency-Key": idempotency_key},
+            device_id=device_id)
         if reply.get("code") != "SUCCESS":
             raise RuntimeError("GOWA did not confirm the reaction")
-        return reply
 
-    def mark_read(self, message_id, phone):
-        """Mark a message read via the linked account.
-
-        GOWA documents that this marks the given message and earlier messages
-        in that chat as read. The receipt is from the linked account only; it
-        is not proof that a human or assistant read the message.
-        """
+    def mark_read(self, message_id, phone, device_id=None):
+        """Sends a read receipt naming this one message ID. GOWA downgrades it to
+        "read-self" when the linked account has read receipts turned off."""
         reply = self.request(
             "POST", f"/message/{urllib.parse.quote(message_id, safe='')}/read",
-            {"phone": phone})
+            {"phone": phone}, device_id=device_id)
         if reply.get("code") != "SUCCESS":
             raise RuntimeError("GOWA did not confirm mark-read")
-        return reply
 
-    def download_media(self, message_id, phone, dest_path, max_bytes, timeout):
-        """Download media via the documented API. Never uses URLs from payloads.
+    def download_media(self, message_id, phone, dest_path, max_bytes, timeout,
+                       device_id=None):
+        """Download through GOWA's API into dest_path and return GOWA's media type.
 
-        Writes at most max_bytes to dest_path. Returns (media_type, filename, size).
+        Only the statics path is used, joined to the configured base URL. URLs
+        from webhooks and from the response's file_url are never followed.
         """
-        q = urllib.parse.urlencode({"phone": phone})
-        path = f"/message/{urllib.parse.quote(message_id, safe='')}/download?{q}"
-        req = urllib.request.Request(
-            self.base + path, method="GET",
-            headers={"Authorization": self.auth, "X-Device-Id": self.device_id})
-        with self.opener.open(req, timeout=timeout) as res:
-            meta = json.loads(res.read(2_000_000))
+        deadline = time.monotonic() + timeout
+        query = urllib.parse.urlencode({"phone": phone})
+        meta = self.request(
+            "GET", f"/message/{urllib.parse.quote(message_id, safe='')}/download?{query}",
+            timeout=timeout, device_id=device_id)
         if meta.get("code") != "SUCCESS":
-            raise RuntimeError("GOWA media download metadata failed")
+            raise RuntimeError("GOWA media download failed")
         results = meta.get("results") or {}
-        file_url = results.get("file_url")
-        if not isinstance(file_url, str) or not file_url:
-            rel = results.get("file_path")
-            if not isinstance(rel, str) or not rel:
-                raise RuntimeError("GOWA media download missing file location")
-            file_url = self.base + "/" + rel.lstrip("/")
-        parsed = urllib.parse.urlparse(file_url)
-        base_parsed = urllib.parse.urlparse(self.base)
-        if parsed.scheme and parsed.netloc and parsed.netloc != base_parsed.netloc:
-            raise RuntimeError("refusing media URL outside GOWA base")
-        media_type = results.get("media_type") or "unknown"
-        filename = results.get("filename") or "media.bin"
-        size_hint = results.get("file_size")
-        if isinstance(size_hint, int) and size_hint > max_bytes:
+        path = results.get("file_path")
+        if (not isinstance(path, str) or not path.startswith("statics/media/")
+                or "\\" in path or any(part in ("", ".", "..") for part in path.split("/"))):
+            raise RuntimeError("GOWA returned an unexpected media path")
+        size = results.get("file_size")
+        if isinstance(size, int) and size > max_bytes:
             raise RuntimeError("media oversize")
-
-        if file_url.startswith("/"):
-            file_url = self.base + file_url
-        req2 = urllib.request.Request(
-            file_url, method="GET",
-            headers={"Authorization": self.auth, "X-Device-Id": self.device_id})
-        Path(dest_path).parent.mkdir(parents=True, exist_ok=True)
+        req = urllib.request.Request(
+            self.base + "/" + urllib.parse.quote(path), method="GET",
+            headers={"Authorization": self.auth,
+                     "X-Device-Id": device_id or self.device_id})
         written = 0
-        with self.opener.open(req2, timeout=timeout) as res, open(dest_path, "wb") as out:
-            while True:
-                chunk = res.read(64 * 1024)
-                if not chunk:
-                    break
+        remaining = max(0.1, deadline - time.monotonic())
+        with self.opener.open(req, timeout=remaining) as res, open(dest_path, "wb") as out:
+            while chunk := res.read1(64 * 1024):
                 written += len(chunk)
                 if written > max_bytes:
-                    out.close()
-                    try:
-                        os.unlink(dest_path)
-                    except OSError:
-                        pass
                     raise RuntimeError("media oversize")
+                if time.monotonic() > deadline:
+                    raise TimeoutError("media download too slow")
                 out.write(chunk)
-        if written == 0:
-            try:
-                os.unlink(dest_path)
-            except OSError:
-                pass
-            raise RuntimeError("empty media")
-        return media_type, filename, written
+        return results.get("media_type")

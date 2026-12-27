@@ -1,14 +1,26 @@
 # Test report
 
-Starting commit: d7d3c7d5d8c980405412bc27f0a689fe3a4fd50a (main)
+Command: `python3 -m unittest tests.test_relay tests.test_features tests.test_limits tests.test_transitions`
+Result: **86 tests, all passed, on Python 3.12.3.**
 
-Command: `python -m unittest tests.test_relay`
+**Gap: Python 3.13 was not available, so nothing has been run on it.** To run:
 
-Result: all tests OK (includes media, reactions, mark-read, and update-check unit tests).
+    docker run --rm --network none -e PYTHONDONTWRITEBYTECODE=1 -v "$PWD":/src:ro -w /src python:3.13-slim python -m unittest tests.test_relay tests.test_features tests.test_limits tests.test_transitions
 
-Update behaviour:
-- `python -m relay.ctl check-update` compares local VERSION/git SHA to GitHub
-- apply requires APPLY_UPDATE=1 on the host; preserves config.json, .env, data/
-- no in-container auto-apply (relay is read-only)
+## State transitions (15 new tests)
+- Restarts: each new text sends once in both directions; redelivery, stopped, uncertain and expired messages do not replay.
+- Upgrade: original-release dedupe, echo, repeat and hourly/minute quota are honoured, including window rollover; earlier-patch sends fill the per-minute ledger.
+- Fail closed: changed secret, changed or removed pair, format conversion, newer schema, long provider pause.
+- Rollback readiness: waits for the quota window, dedupe freshness and provider pause; unreadable state is unsafe; STOP stays set.
 
-No live WhatsApp messages were sent. No push to origin.
+A separate one-off check (not in the ZIP) ran the real code of the original release and both earlier patches against one data directory with the new version: upgrade, restart, rollback, re-upgrade. Each passed: 8 eligible texts, 8 sends, no replays.
+
+## Fixed in this pass
+The previous build ignored the original release's recent quota, echo and repeat history after an upgrade. No default or maximum live cap changed; provider pauses, backoff and STOP are unchanged.
+
+## Limits of what was shown
+- Messages arriving during STOP, a transition hold or a pause are dropped by design. Messages arriving while the relay is down depend on GOWA redelivery, which was not tested.
+- Rollback safety relies on running `prepare-rollback` and waiting for `SAFE`; old code cannot enforce it.
+- The first upgrade cannot detect a changed secret or chat ID. Restored old `data/` cannot be detected.
+- State is timed by the system clock; a large clock jump affects expiry.
+- No Docker build, ZimaOS run, live GOWA or WhatsApp traffic. The earlier phone checks are still open.
