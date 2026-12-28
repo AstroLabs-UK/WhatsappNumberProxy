@@ -57,6 +57,11 @@ def check_config(path):
         print("typing mirror configured for one direction; handset support unverified")
     if cfg.intake_route:
         print("message taking configured; third-party transport and assistant handling need a live test")
+    replaced = sorted(name for name in config.MESSAGE_TEXT
+                      if getattr(cfg.messages, name) != config.MESSAGE_TEXT[name])
+    if replaced:
+        print(f"custom wording: {len(replaced)} automated message(s) replaced in config "
+              f"({', '.join(replaced)}); the third-party note marking is unchanged")
     if cfg.forward_reactions:
         print("reactions also need WEBHOOK_EVENTS=message,message.reaction for gowa")
 

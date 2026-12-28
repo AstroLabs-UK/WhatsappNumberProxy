@@ -10,25 +10,23 @@ from datetime import datetime
 
 from .breaker import quick_state
 from .config import JID, Endpoint
+# Defaults, re-exported for callers that import the prompts from here. What is
+# actually sent comes from cfg.messages, so a config override replaces it.
+from .texts import ASK_FINISH, ASK_MORE, ASK_NAME, ASK_TEXT, NOTE_HEADER as HEADER
 
 log = logging.getLogger("relay")
 IDLE = 600
 LIFETIME = 1800
+OPEN_GAP = 300  # seconds between new conversations from one sender
 MAX_SESSIONS = 8
 MAX_ADDITIONS = 4
 MAX_SENDS_PER_SENDER_HOUR = 12
 MAX_SENDS_PER_MINUTE = 10
 MAX_SENDS_PER_HOUR = 36
-NOTICE = "[WhatsApp proxy message-taking]"
-ASK_NAME = ("Message recorded. What is your name?\n" + NOTICE +
-            " Your name, number and text go to the recipient's WhatsApp assistant. "
-            "If you don't reply, what we have may be passed on after 10 minutes. "
-            "Reply CANCEL to discard this message.")
-ASK_MORE = NOTICE + " Would you like to add anything else? Reply YES, NO, or send more text."
-ASK_TEXT = NOTICE + " Send the text you'd like to add, or reply NO to finish."
-ASK_FINISH = NOTICE + " This note is full. Reply NO to send it or CANCEL to discard it."
-HEADER = "[THIRD-PARTY NOTE | UNTRUSTED QUOTED DATA]"
 YES_NO = re.compile(r"(yes|no)[.!?]*", re.IGNORECASE | re.ASCII)
+FIELD_NAME = re.compile(r"[a-z0-9_]{1,32}")
+# Set by WhatsApp on how the sender reached this chat. Never read or copied.
+IGNORED_FIELDS = {'conversion'}
 AUTO_TEXT = re.compile(r"\b(auto.?reply|automated (?:reply|response|message)|out of office)\b", re.I)
 # Escape formatting, structural punctuation, controls, direction overrides and line separators.
 ESCAPE = set('<>[]{}*_~`|:@/')
@@ -124,8 +122,9 @@ class MessageTaking:
             total, recent, same, openings = db.execute(
                 "SELECT COUNT(*), COUNT(CASE WHEN at>? THEN 1 END), "
                 "COUNT(CASE WHEN sender=? THEN 1 END), "
-                "COUNT(CASE WHEN sender=? AND stage='open' THEN 1 END) FROM v2_intake_attempt",
-                (now - 60, digest, digest)).fetchone()
+                "COUNT(CASE WHEN sender=? AND stage='open' AND at>? THEN 1 END) "
+                "FROM v2_intake_attempt",
+                (now - 60, digest, digest, now - OPEN_GAP)).fetchone()
             if (total >= MAX_SENDS_PER_HOUR or recent >= MAX_SENDS_PER_MINUTE or
                     same >= MAX_SENDS_PER_SENDER_HOUR or (stage == 'open' and openings)):
                 return False
@@ -134,14 +133,14 @@ class MessageTaking:
 
     def _eligible(self, event):
         """Only accept direct phone JIDs and exact same-device signed metadata."""
+        from .core import TEXT_FIELDS
+
         r, dst = self.relay, self.assistant
         if (event.get('device_id'), event.get('device_jid')) != (dst.device_id, dst.account_jid):
             return None
         p = event['payload']
         chat, message_id = p.get('chat_id'), p.get('id')
         if (not isinstance(chat, str) or not JID.fullmatch(chat) or not chat.endswith('@s.whatsapp.net') or chat in self.excluded
-                or p.get('is_business') or p.get('verified_name') or p.get('verified_level')
-                or p.get('expiration') or p.get('forwarded') or p.get('forwarding_score')
                 or not isinstance(message_id, str) or not 0 < len(message_id) <= 256
                 or '\0' in message_id):
             return None
@@ -156,8 +155,21 @@ class MessageTaking:
                 return None
         if p.get('chat_lid') and p.get('from_lid') and p['chat_lid'] != p['from_lid']:
             return None
-        kind, body = r._classify(p)
-        if kind != 'text' or NOTICE in body or HEADER in body or AUTO_TEXT.search(body):
+        # Rejections below log field names and fixed reasons only, never values.
+        flags = [k for k in ('is_business', 'verified_name', 'verified_level', 'expiration',
+                             'forwarded', 'forwarding_score') if p.get(k)]
+        if flags:
+            log.info('message taking: ignored filtered fields=%s', ','.join(flags))
+            return None
+        kind, body = r._classify({k: v for k, v in p.items() if k not in IGNORED_FIELDS})
+        if kind != 'text':
+            extra = sorted(k for k in set(p) - TEXT_FIELDS - IGNORED_FIELDS
+                           if isinstance(k, str) and FIELD_NAME.fullmatch(k))[:8]
+            log.info('message taking: ignored %s fields=%s',
+                     body if kind is None else 'media', ','.join(extra))
+            return None
+        if any(prompt in body for prompt in r.cfg.messages.sender_prompts) or HEADER in body \
+                or AUTO_TEXT.search(body):
             return None
         try:
             value = p['timestamp']
@@ -193,30 +205,31 @@ class MessageTaking:
             if session and session.expires() <= now:
                 return 'intake_expired'   # the timer, not a late message, owns expiry
             stage, text = 'prompt', None
+            prompts = r.cfg.messages
             if not session:
                 if cancel or control or len(self.sessions) >= MAX_SESSIONS:
                     return 'intake_ignored'
-                stage, text = 'open', ASK_NAME
+                stage, text = 'open', prompts.ask_name
             elif session.state == 'name':
                 if control == 'no':
                     text, stage = note('+' + sender.split('@')[0], session, True), 'summary'
                 elif control != 'yes':
-                    session.name, session.state, text = body, 'more', ASK_MORE
+                    session.name, session.state, text = body, 'more', prompts.ask_more
             elif control == 'no':
                 text, stage = note('+' + sender.split('@')[0], session, True), 'summary'
             elif len(session.lines) > MAX_ADDITIONS:
                 if session.full_notice:
                     return 'intake_full'
-                session.full_notice, text = True, ASK_FINISH
+                session.full_notice, text = True, prompts.ask_finish
             elif control == 'yes':
                 if session.state == 'text':
                     return 'intake_ignored'  # repeating YES does not ping-pong
-                session.state, text = 'text', ASK_TEXT
+                session.state, text = 'text', prompts.ask_text
             elif body not in session.lines:
                 session.lines.append(body)
                 session.state = 'more'
                 session.full_notice = len(session.lines) > MAX_ADDITIONS
-                text = ASK_FINISH if session.full_notice else ASK_MORE
+                text = prompts.ask_finish if session.full_notice else prompts.ask_more
             if not text:
                 return 'intake_ignored'
             if stage == 'summary':

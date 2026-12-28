@@ -12,6 +12,7 @@
 | Reactions: add, change, remove | `forward_reactions` + `WEBHOOK_EVENTS` | Only for messages the relay forwarded or received and mapped |
 | One-way typing indicator (experimental) | `typing_from` + opt-in online status | Text typing only, on one existing pair |
 | Read receipt on the source message | `mark_read_on_reply` | After any successful forward, quoted or not (the key name is historical) |
+| Custom wording for every automated message | `messages` | Optional; see [Change the automated wording](../README.md#change-the-automated-wording) |
 
 **Never forwarded:** groups, broadcasts, calls, contact online/offline status, history, view-once, disappearing media, video notes, locations, contacts, polls, edits and deletions. Plain text in a disappearing chat is still forwarded, as before.
 
@@ -192,8 +193,8 @@ ordinary forwards, one alert, and one acknowledgement notice. Both extra
 slots are separate from ordinary traffic and each other. The notice has its
 own rolling one-per-minute pair and sending-account cap and gets one attempt
 per trip. Ordinary reactions use ordinary quota as before. The notice text
-includes only fixed wording and a generated trip ID, not forwarded chat
-content or a raw reaction. No route, recipient or fallback is chosen by the
+includes only the configured notice wording and a generated trip ID, not
+forwarded chat content or a raw reaction. No route, recipient or fallback is chosen by the
 incoming event. Only a valid thumbs-up on the accepted alert for the active
 trip can claim the slot. Other reactions, reactions to another message, and
 duplicates cannot use it.

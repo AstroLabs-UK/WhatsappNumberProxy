@@ -3,6 +3,11 @@ import json
 import os
 import re
 from dataclasses import dataclass, field
+from string import Formatter
+
+from .texts import (ACK_NOTICE, ALERT, ASK_FINISH, ASK_MORE, ASK_NAME, ASK_TEXT,
+                    NOTE_HEADER, QUICK_ALERT, REPEAT_ALERT, REPEAT_NOTICE, RESUMED,
+                    REVIEW_ALERT)
 
 JID = re.compile(r"[0-9]{6,20}@(s\.whatsapp\.net|lid)")
 NAME = re.compile(r"[A-Za-z0-9_-]{1,32}")
@@ -16,12 +21,52 @@ RATE_MODES = ("hourly", "per_minute")
 PAIR_MINUTE_CEILING = 20
 ACCOUNT_MINUTE_CEILING = 30
 
+# Every automated message, its default, and the limits on a config override.
+MESSAGE_TEXT = {
+    "alert": ALERT,
+    "review_alert": REVIEW_ALERT,
+    "quick_alert": QUICK_ALERT,
+    "repeat_alert": REPEAT_ALERT,
+    "ack_notice": ACK_NOTICE,
+    "repeat_notice": REPEAT_NOTICE,
+    "resumed": RESUMED,
+    "ask_name": ASK_NAME,
+    "ask_more": ASK_MORE,
+    "ask_text": ASK_TEXT,
+    "ask_finish": ASK_FINISH,
+}
+TRIP_TEXTS = frozenset({"ack_notice", "repeat_notice"})     # may use {trip}
+SENDER_TEXTS = frozenset({"ask_name", "ask_more", "ask_text", "ask_finish"})
+MESSAGE_MAX = 1000          # characters per message
+SENDER_MIN = 12             # a shorter prompt would filter ordinary replies
+
 
 @dataclass(frozen=True)
 class Endpoint:
     device_id: str
     account_jid: str
     chat: str
+
+
+@dataclass(frozen=True)
+class Messages:
+    """Automated wording: the built-in defaults unless the config replaces a text."""
+    alert: str = ALERT
+    review_alert: str = REVIEW_ALERT
+    quick_alert: str = QUICK_ALERT
+    repeat_alert: str = REPEAT_ALERT
+    ack_notice: str = ACK_NOTICE
+    repeat_notice: str = REPEAT_NOTICE
+    resumed: str = RESUMED
+    ask_name: str = ASK_NAME
+    ask_more: str = ASK_MORE
+    ask_text: str = ASK_TEXT
+    ask_finish: str = ASK_FINISH
+
+    @property
+    def sender_prompts(self):
+        """Texts a third party receives; another proxy must not answer them."""
+        return (self.ask_name, self.ask_more, self.ask_text, self.ask_finish)
 
 
 @dataclass(frozen=True)
@@ -58,6 +103,7 @@ class Config:
     breaker_resume_updates: bool = False  # three reserved system slots
     intake_route: tuple = None  # fixed assistant endpoint and exclusions
     typing_route: tuple = None  # one direction, same linked account
+    messages: Messages = field(default_factory=Messages)  # automated wording
     routes: dict = field(default_factory=dict)      # (device_id, chat) -> (pair, src, dst)
     accounts: dict = field(default_factory=dict)    # device_id -> account JID
 
@@ -81,6 +127,58 @@ def _name(value, where):
     if not isinstance(value, str) or not NAME.fullmatch(value):
         raise ValueError(f"{where} must be 1-32 letters, digits, '-' or '_'")
     return value
+
+
+def _message_text(key, value):
+    """One automated message: bounded, printable, and only the allowed placeholders."""
+    if not isinstance(value, str):
+        raise ValueError(f"messages.{key} must be a string")
+    text = value.strip()
+    if not text:
+        raise ValueError(f"messages.{key} must not be empty")
+    if len(text) > MESSAGE_MAX:
+        raise ValueError(f"messages.{key} must be at most {MESSAGE_MAX} characters")
+    if any((char < ' ' and char != '\n') or char == '\x7f' for char in text):
+        raise ValueError(f"messages.{key} must not contain control characters")
+    try:
+        text.encode("utf-8")
+    except UnicodeError:
+        raise ValueError(f"messages.{key} must be valid text") from None
+    allowed = {"trip"} if key in TRIP_TEXTS else set()
+    try:
+        fields = [(name, spec, conv) for _, name, spec, conv in Formatter().parse(text)
+                  if name is not None]
+    except ValueError:
+        raise ValueError(f"messages.{key} has an unmatched brace") from None
+    for name, spec, conv in fields:
+        if name not in allowed or spec or conv:
+            hint = ("may only use the placeholder " + ", ".join(f"{{{n}}}" for n in sorted(allowed))
+                    if allowed else "takes no placeholders")
+            raise ValueError(f"messages.{key} {hint}")
+    try:
+        text.format(trip="1")      # only {trip} can appear, so this must not fail
+    except (KeyError, IndexError, ValueError):
+        raise ValueError(f"messages.{key} has an unmatched brace") from None
+    if key in SENDER_TEXTS:
+        if len(text) < SENDER_MIN:
+            raise ValueError(f"messages.{key} must be at least {SENDER_MIN} characters; "
+                             "a short prompt would filter ordinary replies")
+        if NOTE_HEADER in text or "third-party note" in text.lower():
+            raise ValueError(f"messages.{key} must not carry the third-party note marking")
+    return text
+
+
+def _messages(raw):
+    if raw is None:
+        return Messages()
+    if not isinstance(raw, dict):
+        raise ValueError("messages must be an object")
+    unknown = set(raw) - set(MESSAGE_TEXT)
+    if unknown:
+        raise ValueError(f"unknown messages keys: {sorted(unknown)}; "
+                         f"allowed: {sorted(MESSAGE_TEXT)}")
+    return Messages(**{key: _message_text(key, raw[key]) if key in raw else MESSAGE_TEXT[key]
+                       for key in MESSAGE_TEXT})
 
 
 def _legacy_pair(data):
@@ -148,7 +246,8 @@ def parse(data):
     if not isinstance(data, dict):
         raise ValueError("config must be a JSON object")
     options = set(BOOLS) | set(INTS) | {"rate_limit_mode"}
-    unknown = set(data) - options - set(LEGACY_KEYS) - {"accounts", "pairs", "breaker", "typing_from", "message_taking"}
+    unknown = set(data) - options - set(LEGACY_KEYS) - {"accounts", "pairs", "breaker",
+                                                      "typing_from", "message_taking", "messages"}
     if unknown:
         raise ValueError(f"unknown config keys: {sorted(unknown)}")
     multi = "pairs" in data or "accounts" in data
@@ -258,7 +357,8 @@ def parse(data):
                 raise ValueError("resume_updates requires quick_resume_minutes and its bound routes")
             breaker["breaker_resume_updates"] = updates
     cfg = Config(pairs=pairs, legacy=not multi, routes=routes, accounts=accounts,
-                 typing_route=typing_route, intake_route=intake_route, **breaker,
+                 typing_route=typing_route, intake_route=intake_route,
+                 messages=_messages(data.get("messages")), **breaker,
                  **{k: v for k, v in data.items() if k in options})
     for key in BOOLS:
         if type(getattr(cfg, key)) is not bool:

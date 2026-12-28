@@ -123,6 +123,24 @@ class ResumeUpdates(Case):
         self.burst(relay, 2)
         self.assertEqual(active_trip(relay.db)[3], 'blocked')  # third alert cannot use either slot
 
+    def test_notices_and_repeat_alert_come_from_config(self):
+        data = enabled()
+        data["messages"] = {"quick_alert": "Paused. Thumbs-up to resume once.",
+                            "repeat_alert": "Paused again. This one stays paused.",
+                            "repeat_notice": "Pause {trip} repeated. Still paused.",
+                            "resumed": "Back on. Carry on."}
+        relay = self.relay(data)
+        ref = self.burst(relay, 2)
+        self.assertEqual(self.gowa.named("text")[-1][2], "Paused. Thumbs-up to resume once.")
+        self.assertEqual(self.ack(relay, ref), "alert_quick_resumed")
+        self.advance()
+        self.assertEqual(self.gowa.named("text")[-1], ("d1", A, "Back on. Carry on.", None))
+        self.burst(relay, 2)
+        repeated = active_trip(relay.db)[0]
+        self.assertEqual(self.gowa.named("text")[-2:],
+                         [("d1", B, f"Pause {repeated} repeated. Still paused.", None),
+                          ("d1", A, "Paused again. This one stays paused.", None)])
+
     def test_full_minute_waits_then_sends_once_and_keeps_both_caps(self):
         data = enabled(n=10)
         relay = self.relay(data)

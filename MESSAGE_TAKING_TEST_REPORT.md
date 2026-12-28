@@ -1,7 +1,0 @@
-# Message-taking: offline checks
-
-Base: `ce5fbd9767227770712820be4ccea62e7e29e67e` on GitHub main. Message-taking is off unless an operator adds `message_taking` to the private config and live sending is enabled. No Docker or server change, push, live send, or credentials are included.
-
-Python 3.13.18: **208 tests passed** (`python -m unittest discover -s tests`), including 16 message-taking tests. The new tests used controlled clocks, fake GOWA, and a signed local HTTP webhook against a mock GOWA server. They cover the name/yes/no sequence, direct extra text, cancellation, timeout, stale and duplicate events, restart, manual STOP/start, transition hold and provider cooldown, unconfirmed sends, rate and draft bounds, exact recipient binding, ID aliases, and control-character and formatting containment. They verify the message-taking attempts do not consume ordinary quota or latch its breaker. Message bodies and clear sender numbers are not written to the relay's rate ledger or logs.
-
-This does not prove WhatsApp delivers the messages, that GOWA reports the expected IDs for a particular handset, or that a particular assistant treats third-party notes as untrusted. Use a supervised test with accounts you control before enabling for real senders. Arbitrary bots cannot be reliably identified from WhatsApp text. This feature suppresses obvious cases and caps attempts; it does not guarantee that all automated senders are recognized. Provider cooldown applies to all traffic on the affected linked account.

@@ -13,26 +13,14 @@ import threading
 import time
 import urllib.error
 
-from .breaker import ALERT_TEXT, THUMBS_UP, is_repeat, quick_state, stop_guard
+from .breaker import THUMBS_UP, is_repeat, quick_state, stop_guard
+# Defaults, re-exported for callers that import the wording from here. What is
+# actually sent comes from cfg.messages, so a config override replaces it.
+from .texts import (ACK_NOTICE as NOTICE_TEXT, QUICK_ALERT, REPEAT_ALERT, REPEAT_NOTICE,
+                    RESUMED as RESUME_TEXT, REVIEW_ALERT)
 
 log = logging.getLogger("relay")
 
-REVIEW_ALERT = ("The relay paused after unusually heavy traffic. Thumbs-up this message "
-                "to ask for a safety check. This won't automatically restart the relay "
-                "or resend anything. If you don't hear back, ask for a check in the app.")
-NOTICE_TEXT = ("[WhatsApp relay] Trip {trip}: thumbs-up recorded on the pause alert. "
-               "The relay is still paused. Safety review requested.")
-
-QUICK_ALERT = ("The relay paused after unusually heavy traffic. If that was you, thumbs-up "
-               "this message to resume once if all safety checks pass. If it pauses again soon, "
-               "it will stay paused for review. If it won't resume, ask for a check in the app.")
-REPEAT_ALERT = ("The relay paused again after a quick resume. It will stay paused for review. "
-                "A thumbs-up won't resume it. If you don't hear back, ask for a check in the app.")
-REPEAT_NOTICE = ("[WhatsApp relay] Trip {trip}: relay paused again after a quick resume. "
-                 "The relay is still paused. Safety review requested.")
-
-
-RESUME_TEXT = "The relay has been reset. You can type again."
 START_TICKET_AGE = 15
 NOTICE_WAIT_SECONDS = 62
 
@@ -135,11 +123,12 @@ def deliver(relay):
     if permitted:
         try:
             if repeat:
-                text = REPEAT_ALERT
+                text = relay.cfg.messages.repeat_alert
             elif relay.cfg.breaker_quick_resume_minutes:
-                text = QUICK_ALERT
+                text = relay.cfg.messages.quick_alert
             else:
-                text = REVIEW_ALERT if relay.cfg.breaker_ack_endpoint else ALERT_TEXT
+                text = (relay.cfg.messages.review_alert if relay.cfg.breaker_ack_endpoint
+                        else relay.cfg.messages.alert)
             sent_id = relay.gowa.send_text(end.chat, text, key, device_id=end.device_id)
             if isinstance(sent_id, str) and 0 < len(sent_id) <= 256 and "\0" not in sent_id:
                 result, reference = "accepted", _ref(relay, end, sent_id)
@@ -183,7 +172,9 @@ def _send_ack_notice(relay, trip, end, key, sent_at, *, repeat=False):
                                               "AND resumed_at IS NULL", (trip,)).fetchone())
         if permitted:
             posting = True
-            text = (REPEAT_NOTICE if repeat else NOTICE_TEXT).format(trip=trip)
+            notice = (relay.cfg.messages.repeat_notice if repeat
+                      else relay.cfg.messages.ack_notice)
+            text = notice.format(trip=trip)
             ref = relay.gowa.send_text(end.chat, text, key, device_id=end.device_id)
             result = ("accepted" if isinstance(ref, str) and 0 < len(ref) <= 256
                       and "\0" not in ref else "uncertain")
@@ -346,7 +337,8 @@ def _send_resume(relay, trip, kind, deadline):
                              (key, trip))
             relay._reserve(key, pair, end.account_jid, relay.clock())
         try:
-            ref = relay.gowa.send_text(end.chat, RESUME_TEXT, key, device_id=end.device_id)
+            ref = relay.gowa.send_text(end.chat, relay.cfg.messages.resumed, key,
+                                       device_id=end.device_id)
             result = ("accepted" if isinstance(ref, str) and 0 < len(ref) <= 256
                       and "\0" not in ref else "uncertain")
         except Exception as exc:

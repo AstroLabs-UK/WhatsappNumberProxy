@@ -13,11 +13,10 @@ import secrets
 import tempfile
 from contextlib import contextmanager
 
+from .texts import ALERT as ALERT_TEXT
+
 log = logging.getLogger("relay")
 
-ALERT_TEXT = ("The relay paused after unusually heavy traffic. You can thumbs-up this "
-              "message to acknowledge it. That won't restart the relay or resend anything. "
-              "Resuming needs a safety check and your separate go-ahead.")
 THUMBS_UP = re.compile("\U0001F44D(\uFE0F|[\U0001F3FB-\U0001F3FF])?")
 ACK_FIELDS = {"type", "action", "emoji", "message_ref", "from"}
 ACK_MAX_AGE = 300
@@ -208,7 +207,7 @@ class Breaker:
             result = "no_notifier"
         else:
             try:
-                reference = self.notifier.send(ALERT_TEXT)
+                reference = self.notifier.send(self.cfg.messages.alert)
                 result = ("delivered" if isinstance(reference, str) and reference
                           else "uncertain")
             except NotDelivered:

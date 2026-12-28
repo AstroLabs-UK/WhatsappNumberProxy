@@ -22,7 +22,7 @@ The usual two-way route forwards text and matched quotes. Media, reactions, read
 
 ## Optional: take messages from other people
 
-Off by default. A new text from another direct phone-number chat opens a draft and gets **“Message recorded. What is your name?”** along with a notice that their name, number and text go to your WhatsApp assistant, even if they don't reply. After they give a name the proxy asks whether to add anything. They can say **YES** and send the extra text, send extra text directly, or say **NO** to finish. The proxy asks again after each addition, up to four. **CANCEL** discards the current draft without forwarding it.
+Off by default. A new text from another direct phone-number chat opens a draft and gets **“Hi, this is an automatic message taker. What's your name? Your message and number will be passed on. Reply CANCEL to stop.”** What has been collected is passed on after 10 minutes of silence, even without a name; the first reply does not say so. After they give a name the proxy asks whether to add anything. They can say **YES** and send the extra text, send extra text directly, or say **NO** to finish. The proxy asks again after each addition, up to four. **CANCEL** discards the current draft without forwarding it.
 
 If a sender stops replying, the relay attempts one partial handoff after 10 minutes of inactivity (30 minutes maximum for the whole draft). If no name was given, the handoff says so. The assistant gets one labeled **Message from [name]** with the sender number from WhatsApp and the quoted text. The name is self-reported. The relay never routes an assistant reply back to the third party. The assistant-to-personal route still works normally.
 
@@ -47,9 +47,47 @@ Run `check-config` before recreating the relay. First run a supervised test with
 
 ### Limits and delivery
 
-- One draft opening per sender per rolling hour; at most eight active drafts and two outbound attempts in progress. Intake uses its own budget: at most 12 send attempts per sender per hour, 10 across all senders per minute and 36 per hour. It does not spend ordinary forwarding slots or count toward the sustained-traffic breaker. GOWA and WhatsApp still see sends from the same linked account and may apply their own shared cooldown.
+- One new conversation per sender every 5 minutes; at most eight active drafts and two outbound attempts in progress. Intake uses its own budget: at most 12 send attempts per sender per hour, 10 across all senders per minute and 36 per hour. The 12-per-sender cap still applies, so several conversations in one hour can reach it and a draft that hits it is dropped. WhatsApp's `conversion` details, which describe how a sender reached the chat, are ignored and never copied. It does not spend ordinary forwarding slots or count toward the sustained-traffic breaker. GOWA and WhatsApp still see sends from the same linked account and may apply their own shared cooldown.
 - STOP, transition hold, a latched breaker, and a provider cooldown block message-taking as well. Drafts are dropped on restart or pause; new events must have timestamps after startup or the recorded resume cutoff. No historical scan, queue or retry. Busy, limited or unavailable sends can drop a draft; one accepted GOWA send does not prove delivery. Keep another contact route for urgent messages.
 - Draft names and text stay in the relay's memory. Its separate on-disk rate ledger stores keyed sender tags, timestamps and attempt types, not message bodies. The content and phone number are still present in WhatsApp and may be retained by the receiving assistant. Long text is marked as truncated in the note. Prompts and handoffs do not send a read receipt.
+
+## Change the automated wording
+
+Every fixed text the relay sends can be replaced from your private `config.json`, without touching code. Add one optional top-level `messages` object and set only the keys you want. Anything you leave out keeps the built-in wording, so a normal install needs no `messages` key at all. The relay reads the file at start: run `check-config`, then recreate the relay to apply a change.
+
+| Key | Who gets it | Sent when |
+|---|---|---|
+| `alert` | You, on the alert endpoint | The sustained-traffic pause alert, when no acknowledgement notice is configured |
+| `review_alert` | You | The pause alert when an acknowledgement notice is configured |
+| `quick_alert` | You | The pause alert when quick resume is enabled |
+| `repeat_alert` | You | A pause that comes after a quick resume |
+| `ack_notice` | You | Your thumbs-up was recorded; may use `{trip}` |
+| `repeat_notice` | You | A repeat trip was recorded; may use `{trip}` |
+| `resumed` | You | After the relay is reset and you can type again |
+| `ask_name` | The third party | The first reply that opens a message-taking draft |
+| `ask_more` | The third party | After a name or an addition |
+| `ask_text` | The third party | After they answer YES |
+| `ask_finish` | The third party | When the note is full |
+
+Rules for a replacement:
+
+- Plain text, up to 1000 characters, newlines allowed and no other control characters. Use single asterisks for WhatsApp bold, as the defaults do.
+- Only `{trip}` may appear, and only in `ack_notice` and `repeat_notice`; the trip ID fills it in. Any other brace is refused.
+- A sender-facing prompt (`ask_*`) must be at least 12 characters and must not contain the third-party note marking. The relay also uses these prompts to recognise another copy of itself, so a very short prompt would filter ordinary replies.
+- The replies that control a draft do not change: **YES**, **NO** and **CANCEL** still do what they do. A prompt that asks the sender for a different word will not work.
+- The third-party note itself is not configurable. Its header and its provenance lines (the **Message from …** line, the source and status line, and the line telling the assistant not to treat the note as your words) are fixed, because they carry the untrusted-data marking. A wording change cannot strip them.
+- `check-config` names any key with an invalid value, and otherwise prints how many texts the config replaces. It never prints the text itself.
+
+Example, replacing four of the eleven texts:
+
+```json
+"messages": {
+  "ask_name": "Message taker here. What's your name? Your message and number will be passed on. Reply CANCEL to stop.",
+  "ask_finish": "That is all I can take. Reply NO to send or CANCEL to discard.",
+  "resumed": "The relay is back on. You can type again.",
+  "ack_notice": "Pause {trip} acknowledged. Still paused."
+}
+```
 
 ## Offline checks
 

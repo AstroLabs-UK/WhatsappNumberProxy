@@ -84,7 +84,7 @@ class Intake(unittest.TestCase):
 
     def test_happy_path_yes_inline_more_and_no(self):
         self.assertEqual(self.say(), 'intake_accepted')
-        self.assertTrue(self.bodies()[0][1].startswith('Message recorded. What is your name?'))
+        self.assertTrue(self.bodies()[0][1].startswith('Hi, this is an automatic message taker.'))
         for body in ('Alice', 'YES!', 'First addition', 'Second addition', 'No.'):
             self.assertEqual(self.say(body), 'intake_accepted')
         text, lines = self.summary()
@@ -204,10 +204,37 @@ class Intake(unittest.TestCase):
         self.assertEqual(self.say('CANCEL'), 'intake_canceled')
         self.assertEqual(self.say(), 'intake_limit')
         self.r = self.make()
-        self.now += 601
+        self.now += intake.OPEN_GAP - 1
         self.r.intake.tick()
         self.assertEqual(self.say(), 'intake_limit')
         self.assertEqual(len(self.link.sent), 1)
+        self.now += 1
+        self.assertEqual(self.say(), 'intake_accepted')
+        self.assertEqual(len(self.link.sent), 2)
+
+    def test_first_message_with_conversion_metadata_is_taken_and_not_copied(self):
+        marker = 'entry-point-marker'
+        self.assertEqual(self.say('Hello', conversion={'entry_point_conversion_source': marker,
+                                                      'conversion_data': marker}),
+                         'intake_accepted')
+        self.say('Alice')
+        self.say('no')
+        self.assertEqual(self.summary()[1], ['Hello'])
+        self.assertNotIn(marker, ''.join(text for _, text in self.bodies()))
+
+    def test_conversion_does_not_bypass_filters_and_rejections_log_names_only(self):
+        secret = 'PRIVATE-VALUE'
+        with self.assertLogs('relay', 'INFO') as logs:
+            for extra in ({'forwarded': True}, {'expiration': 86400}, {'is_business': True},
+                          {'mystery_field': secret}):
+                self.assertEqual(self.say(secret, conversion={'conversion_source': secret},
+                                          **extra), 'intake_ignored')
+        joined = '\n'.join(logs.output)
+        self.assertIn('fields=mystery_field', joined)
+        self.assertIn('fields=forwarded', joined)
+        self.assertNotIn(secret, joined)
+        self.assertNotIn(OTHER.split('@')[0], joined)
+        self.assertEqual(self.link.sent, [])
 
     def test_independent_global_limit_and_bounded_inflight_drafts(self):
         for n in range(intake.MAX_SESSIONS):
