@@ -13,8 +13,9 @@
 | One-way typing indicator (experimental) | `typing_from` + opt-in online status | Text typing only, on one existing pair |
 | Read receipt on the source message | `mark_read_on_reply` | After any successful forward, quoted or not (the key name is historical) |
 | Custom wording for every automated message | `messages` | Optional; see [Change the automated wording](../README.md#change-the-automated-wording) |
+| Group mention notes | `group_mentions` | Optional; quoted untrusted data, allowlisted groups only. See [group mention notes](GROUP_MENTIONS.md) |
 
-**Never forwarded:** groups, broadcasts, calls, contact online/offline status, history, view-once, disappearing media, video notes, locations, contacts, polls, edits and deletions. Plain text in a disappearing chat is still forwarded, as before.
+**Never forwarded:** group chats (except the opt-in mention notes above), broadcasts, calls, contact online/offline status, history, view-once, disappearing media, video notes, locations, contacts, polls, edits and deletions. Plain text in a disappearing chat is still forwarded, as before.
 
 ### Pairs
 

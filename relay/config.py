@@ -6,10 +6,12 @@ from dataclasses import dataclass, field
 from string import Formatter
 
 from .texts import (ACK_NOTICE, ALERT, ASK_FINISH, ASK_MORE, ASK_NAME, ASK_TEXT,
-                    NOTE_HEADER, QUICK_ALERT, REPEAT_ALERT, REPEAT_NOTICE, RESUMED,
-                    REVIEW_ALERT)
+                    GROUP_HEADER, NOTE_HEADER, QUICK_ALERT, REPEAT_ALERT,
+                    REPEAT_NOTICE, RESUMED, REVIEW_ALERT)
 
 JID = re.compile(r"[0-9]{6,20}@(s\.whatsapp\.net|lid)")
+LID = re.compile(r"[0-9]{6,20}@lid")
+GROUP = re.compile(r"[0-9]{6,20}@g\.us")
 NAME = re.compile(r"[A-Za-z0-9_-]{1,32}")
 LEGACY_KEYS = ("spare_jid", "personal_chat_id", "instinct_chat_id", "device_id")
 BOOLS = ("dry_run", "forward_media", "forward_reactions", "mark_read_on_reply")
@@ -39,6 +41,9 @@ TRIP_TEXTS = frozenset({"ack_notice", "repeat_notice"})     # may use {trip}
 SENDER_TEXTS = frozenset({"ask_name", "ask_more", "ask_text", "ask_finish"})
 MESSAGE_MAX = 1000          # characters per message
 SENDER_MIN = 12             # a shorter prompt would filter ordinary replies
+GROUP_MAX = 16              # allowlisted groups per config
+GROUP_LABEL_MAX = 64        # characters in a configured group name
+ACCOUNT_LIDS_MAX = 4        # the linked account's own LID forms
 
 
 @dataclass(frozen=True)
@@ -102,6 +107,7 @@ class Config:
     breaker_quick_resume_clears_minute: bool = False  # opt-in, with quick resume
     breaker_resume_updates: bool = False  # three reserved system slots
     intake_route: tuple = None  # fixed assistant endpoint and exclusions
+    group_route: tuple = None   # fixed assistant endpoint, group labels, account LIDs
     typing_route: tuple = None  # one direction, same linked account
     messages: Messages = field(default_factory=Messages)  # automated wording
     routes: dict = field(default_factory=dict)      # (device_id, chat) -> (pair, src, dst)
@@ -165,6 +171,24 @@ def _message_text(key, value):
                              "a short prompt would filter ordinary replies")
         if NOTE_HEADER in text or "third-party note" in text.lower():
             raise ValueError(f"messages.{key} must not carry the third-party note marking")
+    return text
+
+
+def _group_label(value, index):
+    """A configured group name: bounded, printable, and never a relay marking."""
+    if not isinstance(value, str):
+        raise ValueError(f"group_mentions label {index} must be a string")
+    text = value.strip()
+    if not 1 <= len(text) <= GROUP_LABEL_MAX:
+        raise ValueError(f"group_mentions label {index} must be 1 to {GROUP_LABEL_MAX} characters")
+    if any(char < ' ' or char == '\x7f' for char in text):
+        raise ValueError(f"group_mentions label {index} must not contain control characters")
+    try:
+        text.encode("utf-8")
+    except UnicodeError:
+        raise ValueError(f"group_mentions label {index} must be valid text") from None
+    if GROUP_HEADER.lower() in text.lower() or "untrusted" in text.lower():
+        raise ValueError(f"group_mentions label {index} must not carry the group note marking")
     return text
 
 
@@ -246,8 +270,8 @@ def parse(data):
     if not isinstance(data, dict):
         raise ValueError("config must be a JSON object")
     options = set(BOOLS) | set(INTS) | {"rate_limit_mode"}
-    unknown = set(data) - options - set(LEGACY_KEYS) - {"accounts", "pairs", "breaker",
-                                                      "typing_from", "message_taking", "messages"}
+    unknown = set(data) - options - set(LEGACY_KEYS) - {"accounts", "pairs", "breaker", "typing_from",
+                                                      "message_taking", "group_mentions", "messages"}
     if unknown:
         raise ValueError(f"unknown config keys: {sorted(unknown)}")
     multi = "pairs" in data or "accounts" in data
@@ -294,6 +318,36 @@ def parse(data):
         if len(phones) != len(bindings) or phones & (configured | set(accounts.values())):
             raise ValueError("message_taking phone aliases must be distinct from configured chats")
         intake_route = (route[1], configured | aliases | phones | frozenset(accounts.values()))
+    group_route = None
+    if "group_mentions" in data:
+        raw = data["group_mentions"]
+        _keys(raw, {"device_id", "assistant_chat", "groups"}, {"account_lids"},
+              "group_mentions")
+        device = _name(raw["device_id"], "group_mentions device_id")
+        chat = _jid(raw["assistant_chat"], "group_mentions assistant_chat")
+        route = routes.get((device, chat))
+        if not route or route[2].device_id != device or (not multi and route[1] != pairs[0].b):
+            raise ValueError("group_mentions needs the assistant endpoint of an existing same-device pair")
+        configured = frozenset(end for _, end in routes)
+        labels = raw["groups"]
+        if not isinstance(labels, dict) or not 1 <= len(labels) <= GROUP_MAX:
+            raise ValueError(f"group_mentions groups must name 1 to {GROUP_MAX} groups")
+        groups = {}
+        for index, (group, label) in enumerate(labels.items()):
+            if not isinstance(group, str) or not GROUP.fullmatch(group):
+                raise ValueError(f"group_mentions group {index} must be a group JID ending @g.us")
+            if group in configured or group in accounts.values():
+                raise ValueError(f"group_mentions group {index} must not be a configured chat")
+            groups[group] = _group_label(label, index)
+        lids = raw.get("account_lids", [])
+        if not isinstance(lids, list) or len(lids) > ACCOUNT_LIDS_MAX:
+            raise ValueError(f"group_mentions account_lids must be a list of up to "
+                             f"{ACCOUNT_LIDS_MAX} LID JIDs")
+        if not all(isinstance(lid, str) and LID.fullmatch(lid) for lid in lids):
+            raise ValueError("group_mentions account_lids must be @lid JIDs")
+        if len(set(lids)) != len(lids):
+            raise ValueError("group_mentions account_lids must be distinct")
+        group_route = (route[1], groups, frozenset(lids))
     breaker = {}
     if "breaker" in data:
         raw = data["breaker"]
@@ -358,6 +412,7 @@ def parse(data):
             breaker["breaker_resume_updates"] = updates
     cfg = Config(pairs=pairs, legacy=not multi, routes=routes, accounts=accounts,
                  typing_route=typing_route, intake_route=intake_route,
+                 group_route=group_route,
                  messages=_messages(data.get("messages")), **breaker,
                  **{k: v for k, v in data.items() if k in options})
     for key in BOOLS:
@@ -414,3 +469,17 @@ def check_typing_events(cfg, event_names, presence_on_connect):
 def check_intake_events(cfg, event_names):
     if cfg.intake_route and not cfg.dry_run and "message" not in event_names.split(","):
         raise ValueError("message_taking needs message webhook events")
+
+
+def check_group_events(cfg, event_names):
+    if cfg.group_route and not cfg.dry_run and "message" not in event_names.split(","):
+        raise ValueError("group_mentions needs message webhook events")
+
+
+def check_group_webhook(cfg, ignore_jids):
+    """GOWA drops group traffic before the relay sees it when @g.us is ignored."""
+    if not cfg.group_route:
+        return
+    entries = [entry.strip() for entry in (ignore_jids or "").split(",") if entry.strip()]
+    if "@g.us" in entries or set(entries) & set(cfg.group_route[1]):
+        raise ValueError("group_mentions needs WHATSAPP_WEBHOOK_IGNORE_JIDS without @g.us")

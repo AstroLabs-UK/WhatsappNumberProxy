@@ -42,3 +42,7 @@ ASK_TEXT = "Go ahead, or reply *NO* to finish."
 ASK_FINISH = "That's the limit. Reply *NO* to send or *CANCEL* to discard."
 
 NOTE_HEADER = "[THIRD-PARTY NOTE | UNTRUSTED QUOTED DATA]"
+
+# Fixed first line of every group mention note. Added by the relay, never by a
+# sender: sender text is escaped so this line cannot appear inside a note.
+GROUP_HEADER = "[GROUP CHAT NOTE | UNTRUSTED QUOTED DATA]"

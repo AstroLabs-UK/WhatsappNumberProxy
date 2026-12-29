@@ -95,6 +95,8 @@ def main():
     cfg = config.load(os.environ.get("RELAY_CONFIG", "/config/config.json"))
     config.check_alert_events(cfg, os.environ.get("WEBHOOK_EVENTS", "message"))
     config.check_intake_events(cfg, os.environ.get("WEBHOOK_EVENTS", "message"))
+    config.check_group_events(cfg, os.environ.get("WEBHOOK_EVENTS", "message"))
+    config.check_group_webhook(cfg, os.environ.get("WHATSAPP_WEBHOOK_IGNORE_JIDS", ""))
     config.check_typing_events(cfg, os.environ.get("WEBHOOK_EVENTS", "message"),
                                os.environ.get("WHATSAPP_PRESENCE_ON_CONNECT", "unavailable"))
     secret = config.secret("WEBHOOK_SECRET")
@@ -107,6 +109,9 @@ def main():
              cfg.forward_reactions, cfg.mark_read_on_reply)
     if relay.intake:
         threading.Thread(target=relay.intake.run, daemon=True, name="message-taking").start()
+    if relay.groups:
+        log.info("group mentions on: %d allowlisted group(s); replies stay out of groups",
+                 len(relay.groups.groups))
     make_server(("0.0.0.0", 8080), relay, secret).serve_forever()
 
 

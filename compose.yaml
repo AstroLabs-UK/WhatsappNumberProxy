@@ -24,7 +24,9 @@ services:
       # For reactions set WEBHOOK_EVENTS=message,message.reaction in .env and
       # forward_reactions in config.json.
       WHATSAPP_WEBHOOK_EVENTS: "${WEBHOOK_EVENTS:-message}"
-      WHATSAPP_WEBHOOK_IGNORE_JIDS: "@g.us"
+      # Group mention notes need this empty: GOWA drops group traffic before the
+      # relay can allowlist it. The relay filters to its configured groups.
+      WHATSAPP_WEBHOOK_IGNORE_JIDS: "${WHATSAPP_WEBHOOK_IGNORE_JIDS-@g.us}"
       WHATSAPP_WEBHOOK_INCLUDE_OUTGOING: "false"
       WHATSAPP_WEBHOOK_INCLUDE_RAW: "false"
       WHATSAPP_AUTO_MARK_READ: "false"
@@ -49,6 +51,7 @@ services:
       WEBHOOK_SECRET: "${WEBHOOK_SECRET:?}"
       WEBHOOK_EVENTS: "${WEBHOOK_EVENTS:-message}"
       WHATSAPP_PRESENCE_ON_CONNECT: "${WHATSAPP_PRESENCE_ON_CONNECT:-unavailable}"
+      WHATSAPP_WEBHOOK_IGNORE_JIDS: "${WHATSAPP_WEBHOOK_IGNORE_JIDS-@g.us}"
     volumes:
       - ./config.json:/config/config.json:ro
       - ./data:/data

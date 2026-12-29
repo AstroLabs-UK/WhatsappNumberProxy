@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import media, same_chat
+from .groupchat import GroupMentions
 from .intake import MessageTaking
 from .typing_mirror import TypingMirror
 from .breaker import Breaker, quick_state
@@ -28,6 +29,7 @@ TEXT_FIELDS = {
     "body", "sender_display_name", "from_name", "is_business", "verified_name",
     "verified_level", "replied_to_id", "quoted_body", "replied_to_sender",
     "replied_to_sender_lid", "mentions", "mentions_lid", "mentioned_jids",
+    "mentions_everyone", "group_mentions",
     "forwarded", "forwarding_score", "expiration",
 }
 MEDIA_KEYS = ("image", "video", "audio", "document", "sticker")
@@ -124,6 +126,10 @@ def settled_at(db, max_age):
         value = db.execute("SELECT MAX(at) FROM v2_intake_attempt").fetchone()[0]
         if value is not None:
             until = max(until, value + QUOTA_HORIZON)
+    if "v2_group_note" in tables:
+        value = db.execute("SELECT MAX(at) FROM v2_group_note").fetchone()[0]
+        if value is not None:
+            until = max(until, value + QUOTA_HORIZON)
     for table, column in (("v2_cooldown", "until"), ("v2_meta", "value")):
         if table not in tables:
             continue
@@ -186,6 +192,8 @@ class Relay:
                                notifier, ack_secret, hash_key)
         self.typing = TypingMirror(self) if cfg.typing_route and not cfg.dry_run and gowa else None
         self.intake = (MessageTaking(self) if cfg.intake_route and not cfg.dry_run
+                       and gowa is not None else None)
+        self.groups = (GroupMentions(self) if cfg.group_route and not cfg.dry_run
                        and gowa is not None else None)
         self._deliver_alert()
 
@@ -455,8 +463,14 @@ class Relay:
             return "not_a_message"
         accepted = self._accept(event)
         if isinstance(accepted, str):
-            if self.intake and accepted == "chat_not_allowed" and name == "message":
-                return self.intake.handle(event)
+            if accepted == "chat_not_allowed" and name == "message":
+                # A group chat is never one-to-one: the opt-in paths decide.
+                if self.groups:
+                    outcome = self.groups.handle(event)
+                    if outcome != "group_ignored":
+                        return outcome
+                if self.intake:
+                    return self.intake.handle(event)
             return accepted
         try:
             if name == "message.reaction":

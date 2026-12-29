@@ -1,6 +1,6 @@
 """Operator commands: stop | start | status | check-config [path] | ready |
 prepare-rollback | breaker-check |
-breaker-resume <trip> | chats [device_id] | check-update | update"""
+breaker-resume <trip> | chats [device_id] | groups [device_id] | check-update | update"""
 import os
 import secrets
 import sqlite3
@@ -23,6 +23,8 @@ def check_config(path):
         cfg = config.load(path)
         config.check_alert_events(cfg, os.environ.get("WEBHOOK_EVENTS", "message"))
         config.check_intake_events(cfg, os.environ.get("WEBHOOK_EVENTS", "message"))
+        config.check_group_events(cfg, os.environ.get("WEBHOOK_EVENTS", "message"))
+        config.check_group_webhook(cfg, os.environ.get("WHATSAPP_WEBHOOK_IGNORE_JIDS", ""))
         config.check_typing_events(cfg, os.environ.get("WEBHOOK_EVENTS", "message"),
                                    os.environ.get("WHATSAPP_PRESENCE_ON_CONNECT", "unavailable"))
         for name in ("GOWA_PASSWORD", "WEBHOOK_SECRET"):
@@ -57,6 +59,9 @@ def check_config(path):
         print("typing mirror configured for one direction; handset support unverified")
     if cfg.intake_route:
         print("message taking configured; third-party transport and assistant handling need a live test")
+    if cfg.group_route:
+        print(f"group mentions configured for {len(cfg.group_route[1])} group(s); "
+              "the relay adds the group header, and nothing is ever sent into a group")
     replaced = sorted(name for name in config.MESSAGE_TEXT
                       if getattr(cfg.messages, name) != config.MESSAGE_TEXT[name])
     if replaced:
@@ -374,6 +379,16 @@ def main():
         print("linked account:", device.get("jid"))
         for chat in gowa.request("GET", "/chats?limit=50")["results"]["data"]:
             print(f'{chat["jid"]!s:40} {chat["name"]!r}')
+        return
+    elif command == "groups":
+        # Prints group identifiers to your terminal only, for filling in config.json.
+        gowa = Gowa(os.environ.get("GOWA_URL", "http://gowa:3000"), "relay",
+                    os.environ["GOWA_PASSWORD"],
+                    sys.argv[2] if len(sys.argv) > 2 else "relay")
+        device = gowa.request("GET", "/devices/" + urllib.parse.quote(gowa.device_id, safe=""))["results"]
+        print("linked account:", device.get("jid"))
+        for group in gowa.request("GET", "/user/my/groups?limit=100")["results"].get("data", []):
+            print(f'{group.get("jid")!s:40} {group.get("name")!r}')
         return
     elif command == "check-update":
         from . import update as upd
